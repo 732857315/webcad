@@ -15,12 +15,17 @@
 #![allow(clippy::neg_cmp_op_on_partial_ord)]
 
 pub mod app;
+pub mod automation;
+#[cfg(target_arch = "wasm32")]
+pub mod automation_web;
 pub mod cmdline;
 pub mod commands;
 pub mod demo;
 pub mod dimgen;
 pub mod display;
 pub mod editor;
+pub mod electronics;
+pub mod electronics_commands;
 pub mod files;
 pub mod gpu;
 pub mod i18n;

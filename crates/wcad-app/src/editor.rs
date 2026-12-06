@@ -32,6 +32,7 @@ pub enum AppRequest {
     Export(ExportFormat),
     SetWorkspace(Workspace),
     LoadDemo,
+    ShowAutomation,
     /// Show a dock panel by id (e.g. `"layers"`).
     ShowPanel(&'static str),
     /// Signal a registered UI hook to open its parameter dialog.
@@ -58,6 +59,14 @@ pub enum Workspace {
     #[default]
     Drafting,
     Modeling,
+    Schematic,
+    Pcb,
+}
+
+impl Workspace {
+    pub fn is_electronics(self) -> bool {
+        matches!(self, Self::Schematic | Self::Pcb)
+    }
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -89,9 +98,17 @@ pub struct CursorInfo {
     pub tracking: Option<(DVec2, f64)>,
 }
 
+#[derive(Clone, Debug, PartialEq, serde::Serialize)]
+pub struct ElectronicsSelection {
+    pub kind: &'static str,
+    pub id: String,
+}
+
 pub struct Editor {
     pub doc: Document,
     pub selection: Selection,
+    pub electronics_selection: Option<ElectronicsSelection>,
+    pub workspace: Workspace,
     pub draft: DraftSettings,
     pub lang: Lang,
     pub registry: Arc<CommandRegistry>,
@@ -119,6 +136,7 @@ fn merge(into: &mut ChangeSet, c: ChangeSet) {
     into.tables |= c.tables;
     into.blocks |= c.blocks;
     into.part |= c.part;
+    into.electronics |= c.electronics;
     into.all |= c.all;
 }
 
@@ -127,6 +145,8 @@ impl Editor {
         let mut e = Self {
             doc: Document::new(),
             selection: Selection::default(),
+            electronics_selection: None,
+            workspace: Workspace::Drafting,
             draft: DraftSettings::default(),
             lang: Lang::default(),
             registry,
@@ -158,6 +178,7 @@ impl Editor {
         self.tool = None;
         self.preview.clear();
         self.selection.clear();
+        self.electronics_selection = None;
         self.hover = None;
         self.window_start = None;
         self.last_point = None;
@@ -183,6 +204,19 @@ impl Editor {
         } else {
             self.index
                 .update(&self.doc.drawing, ch.entities.iter().copied());
+        }
+        let electronics = &self.doc.electronics;
+        if self
+            .electronics_selection
+            .as_ref()
+            .is_some_and(|selection| !match selection.kind {
+                "component" => electronics.components.contains_key(&selection.id),
+                "wire" => electronics.wires.contains_key(&selection.id),
+                "track" => electronics.tracks.contains_key(&selection.id),
+                _ => false,
+            })
+        {
+            self.electronics_selection = None;
         }
         let d = &self.doc.drawing;
         self.selection.retain(|id| d.entities.contains_key(&id));
@@ -449,6 +483,18 @@ impl Editor {
 
     /// Handle one command-line submission.
     pub fn submit(&mut self, line: &str) {
+        // Preserve literal TEXT/MTEXT input; structured automation is a command, not text content.
+        if !self.tool_accepts().text
+            && let Some((command, json)) = line.trim().split_once(char::is_whitespace)
+            && command.eq_ignore_ascii_case("AI")
+            && json.trim_start().starts_with('{')
+        {
+            match crate::automation::execute_json(self, json.trim_start()) {
+                Ok(output) => self.info(output),
+                Err(error) => self.error(error),
+            }
+            return;
+        }
         let (keywords, accepts) = match &self.tool {
             Some(t) => (t.keywords(self.lang), t.accepts()),
             None => (Vec::new(), Accept::NONE),

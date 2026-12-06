@@ -14,6 +14,7 @@ directory between runs (a throwaway or git-ignored directory); do not use Chrome
 and wheel before the screenshot. CLICK=x,y (or multiple x,y pairs separated by semicolons) clicks
 UI controls after loading. VIEWPORT=390x844 sets an exact CSS viewport; MOBILE=1 enables
 mobile/touch emulation. OFFLINE=1 reloads through the installed service worker without the network.
+EDA_SMOKE=1 exercises the electronics browser API (snapshot, preview, apply, stale rejection).
 Fails on JavaScript exceptions, console errors, a stuck loader, an error box or an empty canvas.
 """
 import base64, json, os, socket, struct, subprocess, sys, time, urllib.request
@@ -143,6 +144,48 @@ try:
             try: log_event(recv_msg())
             except (socket.timeout, TimeoutError): pass
         s.settimeout(120)
+    if os.environ.get("EDA_SMOKE") == "1":
+        smoke = call("Runtime.evaluate", awaitPromise=True, returnByValue=True, expression="""(async () => {
+          const assert = (ok, message) => { if (!ok) throw new Error(message); };
+          assert(typeof window.webcad?.request === 'function', 'browser bridge missing');
+          const read = () => window.webcad.request({action: 'snapshot'});
+          const before = await read();
+          const schema = await window.webcad.request({action: 'schema'});
+          assert(schema.$defs.operation, 'operation schema missing');
+          const proposal = {
+            action: 'preview', expected_revision: before.revision,
+            expected_document_generation: before.document_generation,
+            actor: 'browser-smoke', label: 'Board width test',
+            operations: [{op: 'set_board', board: {...before.electronics.board,
+              width: before.electronics.board.width + 1}}]
+          };
+          const preview = await window.webcad.request(proposal);
+          assert(preview.changed && !preview.applied, 'preview result incorrect');
+          assert((await read()).revision === before.revision, 'preview mutated document');
+          const applied = await window.webcad.request({...proposal, action: 'apply'});
+          assert(applied.revision === before.revision + 1, 'apply must be one transaction');
+          let staleRejected = false;
+          try { await window.webcad.request({...proposal, action: 'apply'}); }
+          catch (_) { staleRejected = true; }
+          assert(staleRejected, 'stale edit was accepted');
+          const after = await read();
+          assert(after.electronics.board.width === before.electronics.board.width + 1,
+            'applied board was not visible in snapshot');
+          await window.webcad.request({...proposal, action: 'apply', expected_revision: after.revision,
+            operations: [{op: 'set_board', board: before.electronics.board}]});
+          const restored = await read();
+          assert(JSON.stringify(restored.electronics) === JSON.stringify(before.electronics),
+            'restoring the board changed other electronics data');
+          return {ok: true, components: before.counts.components, staleRejected,
+            revision: restored.revision, pinPositions: before.pin_positions.length};
+        })()""")
+        detail = smoke.get("result", {})
+        if detail.get("exceptionDetails"):
+            raise RuntimeError("EDA browser smoke failed: " + json.dumps(detail["exceptionDetails"]))
+        result = detail.get("result", {}).get("value", {})
+        if not result.get("ok"):
+            raise RuntimeError("EDA browser smoke returned no success result")
+        print("electronics:", json.dumps(result))
     r = call("Page.captureScreenshot", format="png")
     open(out, "wb").write(base64.b64decode(r["result"]["data"]))
     print("screenshot", out, os.path.getsize(out), "bytes")

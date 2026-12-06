@@ -105,6 +105,7 @@ impl CommandRegistry {
         crate::panels::register_builtin(&mut r);
         crate::modeling::register(&mut r);
         crate::panels::extra::register(&mut r);
+        crate::electronics_commands::register(&mut r);
         r
     }
 

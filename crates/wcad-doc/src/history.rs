@@ -3,6 +3,7 @@
 use indexmap::IndexMap;
 
 use crate::drawing::{Block, Tables};
+use crate::electronics::Electronics;
 use crate::entity::Entity;
 use crate::ids::{BlockId, EntityId};
 use crate::part::Part;
@@ -21,6 +22,7 @@ pub(crate) struct Transaction {
     pub tables: Option<(Tables, Tables)>,
     pub blocks: Option<(IndexMap<BlockId, Block>, IndexMap<BlockId, Block>)>,
     pub part: Option<(Part, Part)>,
+    pub electronics: Option<(Electronics, Electronics)>,
 }
 
 impl Transaction {
@@ -29,6 +31,7 @@ impl Transaction {
             && self.tables.is_none()
             && self.blocks.is_none()
             && self.part.is_none()
+            && self.electronics.is_none()
     }
 }
 

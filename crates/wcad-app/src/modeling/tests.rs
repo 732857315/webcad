@@ -336,6 +336,195 @@ fn duplicate_missing_self_and_empty_tools_are_rejected_before_commit() {
 }
 
 #[test]
+fn boolean_edit_rejects_another_feature_type_without_retyping_it() {
+    let mut ed = editor();
+    cube(&mut ed, DVec3::ZERO);
+    cube(&mut ed, DVec3::splat(0.5));
+    let primitive = cube(&mut ed, DVec3::splat(5.0));
+    let before = ed.doc.part.clone();
+    let revision = ed.doc.revision();
+    let error = BooleanDialog::new(&ed, BooleanKind::Subtract, Some(primitive))
+        .err()
+        .expect("primitive must not open as a boolean edit");
+    assert!(error.contains("not a boolean"), "{error}");
+    assert_eq!(ed.doc.part, before);
+    assert_eq!(ed.doc.revision(), revision);
+}
+
+fn boolean_frame(
+    ctx: &egui::Context,
+    ed: &mut Editor,
+    events: Vec<egui::Event>,
+) -> egui::FullOutput {
+    let mut output = ctx.run_ui(
+        egui::RawInput {
+            screen_rect: Some(egui::Rect::from_min_size(
+                egui::Pos2::ZERO,
+                egui::vec2(800.0, 700.0),
+            )),
+            events,
+            ..Default::default()
+        },
+        |ui| operations::boolean_ui(ui.ctx(), ed),
+    );
+    output.textures_delta.clear();
+    output
+}
+
+fn boolean_text_position(output: &egui::FullOutput, text: &str) -> egui::Pos2 {
+    output
+        .shapes
+        .iter()
+        .rev()
+        .find_map(|shape| match &shape.shape {
+            egui::Shape::Text(t) if t.galley.job.text == text => {
+                Some(t.pos + t.galley.size() * 0.5)
+            }
+            _ => None,
+        })
+        .unwrap_or_else(|| panic!("missing boolean dialog label {text:?}"))
+}
+
+fn boolean_click(ctx: &egui::Context, ed: &mut Editor, position: egui::Pos2) -> egui::FullOutput {
+    let mut output = egui::FullOutput::default();
+    for pressed in [true, false] {
+        output = boolean_frame(
+            ctx,
+            ed,
+            vec![
+                egui::Event::PointerMoved(position),
+                egui::Event::PointerButton {
+                    pos: position,
+                    button: egui::PointerButton::Primary,
+                    pressed,
+                    modifiers: egui::Modifiers::NONE,
+                },
+            ],
+        );
+    }
+    output
+}
+
+#[test]
+fn boolean_dialog_requires_explicit_roles_and_applies_mouse_selection() {
+    let mut ed = editor();
+    let target = cube(&mut ed, DVec3::ZERO);
+    let tool = cube(&mut ed, DVec3::splat(0.5));
+    let original = ed.doc.part.clone();
+    let target_name = feature_name(&ed.doc.part, target);
+    let tool_name = feature_name(&ed.doc.part, tool);
+    let ctx = egui::Context::default();
+    ctx.data_mut(|data| data.insert_temp(egui::Id::new(operations::BOOLEAN_REQUESTS[1]), true));
+    for _ in 0..3 {
+        boolean_frame(&ctx, &mut ed, vec![]);
+    }
+    let output = boolean_frame(&ctx, &mut ed, vec![]);
+    assert!(output.shapes.iter().any(|shape| matches!(&shape.shape, egui::Shape::Text(t) if t.galley.job.text.contains("First select the target"))));
+    let ok = boolean_text_position(&output, "OK");
+    boolean_click(&ctx, &mut ed, ok);
+    assert_eq!(
+        ed.doc.part, original,
+        "disabled Apply must not create a feature"
+    );
+    let output = boolean_frame(&ctx, &mut ed, vec![]);
+    let picker = boolean_text_position(&output, "Select...");
+    boolean_click(&ctx, &mut ed, picker);
+    let output = boolean_frame(&ctx, &mut ed, vec![]);
+    boolean_click(&ctx, &mut ed, boolean_text_position(&output, &target_name));
+    let state = ctx
+        .data(|data| data.get_temp::<BooleanDialog>(egui::Id::new("modeling.boolean.state")))
+        .unwrap();
+    assert_eq!(state.target, Some(BodyRef(target)));
+    assert!(state.tools.is_empty());
+    let output = boolean_frame(&ctx, &mut ed, vec![]);
+    boolean_click(&ctx, &mut ed, boolean_text_position(&output, &tool_name));
+    let state = ctx
+        .data(|data| data.get_temp::<BooleanDialog>(egui::Id::new("modeling.boolean.state")))
+        .unwrap();
+    assert_eq!(state.tools, vec![BodyRef(tool)]);
+    let output = boolean_frame(&ctx, &mut ed, vec![]);
+    boolean_click(&ctx, &mut ed, boolean_text_position(&output, "OK"));
+    assert_eq!(ed.doc.part.features.len(), original.features.len() + 1);
+    near(volume(&ed, target), 0.875);
+    assert!(
+        checked_regen(&ed.doc.part, ed.lang)
+            .unwrap()
+            .body(BodyRef(tool))
+            .is_none()
+    );
+    ed.doc.undo().unwrap();
+    assert_eq!(ed.doc.part, original);
+}
+
+#[test]
+fn disjoint_boolean_dialog_explains_no_cut_and_tool_removal_before_apply() {
+    let mut ed = editor();
+    let a = cube(&mut ed, DVec3::ZERO);
+    let b = cube(&mut ed, DVec3::splat(10.0));
+    let before = ed.doc.part.clone();
+    let mut dialog = BooleanDialog::new(&ed, BooleanKind::Subtract, None).unwrap();
+    dialog.target = Some(BodyRef(a));
+    dialog.tools = vec![BodyRef(b)];
+    let ctx = egui::Context::default();
+    ctx.data_mut(|data| data.insert_temp(egui::Id::new("modeling.boolean.state"), dialog));
+    for _ in 0..3 {
+        boolean_frame(&ctx, &mut ed, vec![]);
+    }
+    let output = boolean_frame(&ctx, &mut ed, vec![]);
+    let texts: Vec<_> = output
+        .shapes
+        .iter()
+        .filter_map(|shape| match &shape.shape {
+            egui::Shape::Text(t) => Some(t.galley.job.text.as_str()),
+            _ => None,
+        })
+        .collect();
+    assert!(
+        texts
+            .iter()
+            .any(|text| text.contains("no material will be cut"))
+    );
+    assert!(
+        texts
+            .iter()
+            .any(|text| text.contains("removed from active bodies"))
+    );
+    assert_eq!(ed.doc.part, before);
+}
+
+#[test]
+fn boolean_edit_cannot_consume_tools_needed_by_downstream_features() {
+    let mut ed = editor();
+    let a = cube(&mut ed, DVec3::ZERO);
+    let b = cube(&mut ed, DVec3::splat(0.5));
+    let mut combine = BooleanDialog::new(&ed, BooleanKind::Union, None).unwrap();
+    combine.target = Some(BodyRef(a));
+    combine.tools = vec![BodyRef(b)];
+    combine.keep_tools = true;
+    let boolean_id = combine.apply(&mut ed).unwrap();
+    let mut downstream =
+        PrimitiveDialog::new(&ed, Primitive::Box { size: DVec3::ONE }, None).unwrap();
+    downstream.placement = DAffine3::from_translation(DVec3::splat(0.75));
+    downstream.op = BodyOp::Join {
+        target: Some(BodyRef(b)),
+    };
+    let downstream_id = downstream.apply(&mut ed).unwrap();
+    let before = ed.doc.part.clone();
+    let ids = ed.doc.ids().clone();
+    let revision = ed.doc.revision();
+    let mut edit = BooleanDialog::new(&ed, BooleanKind::Union, Some(boolean_id)).unwrap();
+    edit.keep_tools = false;
+    let error = edit.apply(&mut ed).unwrap_err();
+    assert!(
+        error.contains(&format!("[#{}]", downstream_id.0)),
+        "{error}"
+    );
+    assert_eq!(ed.doc.part, before);
+    assert_eq!(ed.doc.ids(), &ids);
+    assert_eq!(ed.doc.revision(), revision);
+}
+
+#[test]
 fn failed_kernel_regeneration_preserves_document_allocator_and_redo() {
     let mut ed = editor();
     let a = cube(&mut ed, DVec3::ZERO);

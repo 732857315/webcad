@@ -11,7 +11,7 @@
 <meta name="apple-mobile-web-app-capable" content="yes">
 <meta name="apple-mobile-web-app-status-bar-style" content="black-translucent">
 <meta name="apple-mobile-web-app-title" content="webcad">
-<meta name="description" content="webcad — 浏览器中的二维绘图与三维实体建模 / 2D drafting and 3D solid modeling in the browser">
+<meta name="description" content="webcad — 浏览器中的二维绘图、三维建模、电路图与 PCB / CAD, schematics and PCB design in the browser">
 <title>webcad</title>
 <link rel="manifest" href="./manifest.webmanifest">
 <link rel="icon" type="image/png" href="./icons/icon-192.png">
@@ -71,8 +71,11 @@
     if (typeof WebAssembly !== "object") {
       throw new Error("此浏览器不支持 WebAssembly / WebAssembly is not supported by this browser");
     }
-    const { default: init } = await import("./{{JS}}");
+    const { default: init, webcadRequest } = await import("./{{JS}}");
     await init({ module_or_path: new URL("./{{WASM}}", import.meta.url) });
+    window.webcad = Object.freeze({
+      request: async (request) => JSON.parse(await webcadRequest(JSON.stringify(request))),
+    });
   } catch (e) {
     console.error(e);
     fail(String((e && e.stack) || e));

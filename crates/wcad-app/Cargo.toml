@@ -6,6 +6,7 @@ edition.workspace = true
 rust-version.workspace = true
 license.workspace = true
 publish = false
+default-run = "webcad"
 
 # One bin for both targets: on wasm32 wasm-bindgen turns `main` into the start function.
 [[bin]]

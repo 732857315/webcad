@@ -20,18 +20,29 @@
 | 实体建模 | BOX、CYLINDER、SPHERE、CONE、TORUS；UNION、SUBTRACT、INTERSECT；封闭二维轮廓 EXTRUDE、REVOLVE，均有参数窗口 |
 | 模型管理 | 模型树重命名、压缩/解除、删除及依赖检查；基本体/布尔参数编辑；MEASURE3D；EXPORTSTL、EXPORTOBJ、EXPORTSTEP |
 | 绘图与文件管理 | 图层、颜色、线型、属性、对象捕捉、正交/极轴、撤销/重做；`.wcad`/`.wcadz` 保存与打开；DXF/DWG 导入导出；SVG/PDF 导出 |
+| 电路图与 PCB | SCHEMATIC、PCB：共享元件与网络、基础符号库、元件放置与属性编辑、连线、双面走线、飞线与基础规则检查 |
+| AI 协同 | AIWORKSPACE：JSON 状态读取、操作预览与一次性提交、版本冲突保护；浏览器 API 与无窗口 JSONL CLI，详见 [AI 操作协议](docs/AUTOMATION.md) |
 | 网页与界面 | 中文/英文、内置字体、桌面/窄屏布局、触摸导航、单线程 WebAssembly、Service Worker 离线缓存 |
 
 ### 操作示例
 
-1. 新建空图后执行 `RECTANG`，输入 `0,0`、`40,20`；执行 `SELECTALL`、`EXTRUDE`，在窗口设置距离并点击“创建”。二维原图保留，草图与实体作为一次可撤销操作生成。
+1. 新建空图后执行 `RECTANG`，输入 `0,0`、`40,20`；执行 `SELECTALL`、`EXTRUDE`，设置起始平面偏移及单向、对称或双向距离。点击“预览结果”检查可旋转的结果、坐标边界与近似体积，再点击“创建”。二维原图保留，草图与实体作为一次可撤销操作生成。
 2. 执行 `BOX` 设置尺寸和原点；再建立其他基本体。`UNION` 等布尔窗口必须选择目标和工具实体，不会无提示地修改最后一个实体。
 3. `TEXT` 依次输入插入点、高度、角度、正文；`DIMLINEAR` 输入两点及尺寸线位置。填充先选封闭边界，执行 `HATCH`，设置图案后 Enter 确认。`STYLE`/`DIMSTYLE` 打开样式面板，修改后点击“应用”。
 
 二维修改支持预选择或命令内选择；取消尚未确认的操作不写入文档。模型参数只有再生成功才提交，错误不会留下半个特征。Escape 可关闭建模窗口。空的功能标签不显示。
 
+切槽时，在二维视图选取切槽轮廓，执行 `EXTRUDE`，选择“切除”和明确的目标实体；起始平面偏移可定位到顶面，翻转正向后输入槽深。“贯穿目标”沿法线双向跨过所选目标，不受其他实体影响。贴面切除保持输入深度，不自动加长刀具；没有切掉材料时会提示检查方向和深度。修改参数、选中轮廓或文档后，旧预览自动失效。
+
+### 电路设计与 AI 协同
+
+从右上角选择“电路图”或“PCB”，也可输入 `SCHEMATIC`、`PCB`。空白电子设计中可加载示例，放置电阻、电容、LED 和双引脚连接器；两种视图共享同一个网络表，位置分别编辑。使用连接工具点击引脚，PCB 中选择铜层与线宽进行走线。元件可选中、拖动、旋转、锁定及在属性面板精确修改；引脚可从网络中断开，再连接到其他网络。
+
+`AIWORKSPACE` 打开协同面板：复制结构化快照交给 AI，粘贴操作方案，先预览再应用；每批操作可一次撤销。程序化调用可使用 `window.webcad.request(...)`、命令行 `AI {JSON}` 或 `cargo run -p wcad-app --bin webcad-cli`。协议、样例与版本检查见 [docs/AUTOMATION.md](docs/AUTOMATION.md)。原生保存和自动恢复包含电子设计数据，旧 `.wcad` 文件仍可打开。新保存文件使用格式版本 2，旧版程序会拒绝打开，以免丢失电子设计数据。
+
 ### 尚未完成与限制
 
+- 电子设计目前是基础编辑器：内置四类双引脚元件和矩形双层板，不含电路仿真、任意封装库、过孔、铺铜、自动布线或 Gerber 制造输出；基础规则检查不能替代生产级 ERC/DRC。现有 DXF/SVG/PDF 导出仍针对二维 CAD 绘图。
 - 完整约束草图编辑器、三维边圆角/倒角、三维阵列/镜像、图块创建与属性编辑等尚无完整交互入口；不能将内核测试通过等同于这些产品功能已完成。
 - 拉伸/旋转接受简单闭合线、圆、圆弧及 bulge 多段线，最多 2048 段；不接受椭圆、样条、开放或相交/接触边界。界面提供 XY/XZ/YZ 平面及世界轴，不提供任意面/轴选择。
 - 阵列为非关联世界 XY 矩形阵列，最多 10000 个实体；缩放仅为正等比。倒角仅支持直线，延伸不支持闭合曲线或样条。椭圆/样条偏移输出近似多段线。
@@ -86,17 +97,27 @@ cargo run              # 直接运行桌面版
 | Modeling | BOX, CYLINDER, SPHERE, CONE, TORUS; UNION, SUBTRACT, INTERSECT; EXTRUDE and REVOLVE of closed 2D contours, with parameter dialogs |
 | Model management | Rename, suppress/restore and delete with dependency checks; primitive/boolean parameter editing; MEASURE3D; EXPORTSTL, EXPORTOBJ, EXPORTSTEP |
 | Drawing and files | Layers, colors, linetypes, properties, snaps, ortho/polar, undo/redo; native `.wcad`/compressed `.wcadz`; DXF/DWG import/export; SVG/PDF export |
+| Electronics | SCHEMATIC / PCB workspaces, shared components and nets, symbol placement, property editing, wires, two copper layers, ratsnest and basic rule checks |
+| AI collaboration | AIWORKSPACE proposal preview/apply, atomic undo, revision checks; browser API and headless JSONL CLI ([protocol](docs/AUTOMATION.md)) |
 | Web and UI | Chinese/English, embedded font, desktop/narrow layouts, touch navigation, single-threaded WebAssembly, offline service worker |
 
 ### Example workflows
 
-1. In an empty drawing, run `RECTANG`, enter `0,0` and `40,20`, then `SELECTALL` and `EXTRUDE`. Set the distance and click Create. The source drawing is retained; one undo removes both the generated sketch and solid feature.
+1. In an empty drawing, run `RECTANG`, enter `0,0` and `40,20`, then `SELECTALL` and `EXTRUDE`. Set the start-plane offset and blind, symmetric or two-sided distances. Preview result shows an orbitable result, coordinate bounds and approximate volume before Create. The source drawing is retained; one undo removes both the generated sketch and solid feature.
 2. Run `BOX` to set dimensions and origin, then add other primitives. Boolean dialogs require explicit target and tool selection instead of silently modifying the last body.
 3. `TEXT` asks for insertion point, height, angle and content. `DIMLINEAR` takes two points and a dimension-line position. For `HATCH`, select closed boundaries, configure the pattern, then confirm with Enter. `STYLE`/`DIMSTYLE` edits use an explicit Apply button.
 
 2D editing accepts preselection or in-command selection. Cancellation does not commit unfinished work. Model changes commit only after successful regeneration, so failures do not leave partial features. Escape closes modeling dialogs. Empty ribbon tabs are hidden.
 
+### Electronics and AI
+
+Open SCHEMATIC or PCB from the workspace selector or command line. Load the example in an empty electronics document, place two-pin components and connect their pins. Schematic and board placements are independent; connectivity is shared. Native save/load, autosave and undo include electronics.
+
+Use AIWORKSPACE to copy a snapshot, preview a JSON proposal and apply it as one undoable transaction. Browser agents can call `window.webcad.request(...)`; scripts can run the `webcad-cli` binary. See the [automation protocol](docs/AUTOMATION.md).
+
 ### Remaining limitations
+
+- Electronics is a basic editor with four two-pin component kinds and rectangular two-layer boards. Simulation, custom footprint libraries, vias, copper fills, autorouting and Gerber manufacturing output are not implemented. Checks are basic, not production ERC/DRC. Existing DXF/SVG/PDF export remains for the CAD drawing.
 
 - The full constraint-sketch editor, 3D edge fillet/chamfer, 3D patterns/mirror, and block creation/attribute editing do not yet have complete interactive entry points. Kernel support is not equivalent to a finished UI feature.
 - Extrude/revolve accepts at most 2048 segments of simple closed lines, circles, arcs and bulge polylines. Ellipses, splines, open, crossing or touching boundaries are rejected. The UI offers XY/XZ/YZ planes and world axes, not arbitrary face/axis picking.

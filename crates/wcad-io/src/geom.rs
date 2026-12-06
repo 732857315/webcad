@@ -503,7 +503,7 @@ pub(crate) fn nurbs_segs(s: &Nurbs2) -> Option<(DVec2, Vec<Seg>)> {
     let mut pts: Vec<H> = Vec::with_capacity(n);
     for i in 0..n {
         let w = if rational_data { s.weights[i] } else { 1.0 };
-        if !(w.is_finite() && w > 0.0) || !finite(s.ctrl[i]) {
+        if !(w.is_finite() && w > 0.0 && finite(s.ctrl[i])) {
             return None;
         }
         pts.push([s.ctrl[i].x * w, s.ctrl[i].y * w, w]);

@@ -372,6 +372,25 @@ mod tests {
     }
 
     #[test]
+    fn automation_prefix_preserves_cad_text_input() {
+        let mut h = Harness::new();
+        h.cmd("TEXT")
+            .cmd("0,0")
+            .cmd("2")
+            .cmd("0")
+            .cmd("AI circuit board");
+        let text = h.of_type("TEXT");
+        assert_eq!(text.len(), 1);
+        let EntityKind::Text(text) = &text[0].1 else {
+            panic!("text expected")
+        };
+        assert_eq!(text.text, "AI circuit board");
+        h.cmd(r#"Ai {"action":"snapshot"}"#);
+        let snapshot: serde_json::Value = serde_json::from_str(h.last_message()).unwrap();
+        assert_eq!(snapshot["action"], "snapshot");
+    }
+
+    #[test]
     fn garbage_input_never_panics() {
         let mut h = Harness::new();
         for s in [

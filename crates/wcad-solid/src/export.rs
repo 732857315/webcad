@@ -5,6 +5,7 @@ use std::fmt::Write as _;
 use serde::{Deserialize, Serialize};
 use wcad_math::{BBox3, DVec3};
 
+use crate::analysis::Analysis;
 use crate::body::{Body, BodyRep};
 use crate::tess::{TriMesh, tessellate};
 use crate::{Error, Result};
@@ -135,10 +136,20 @@ pub fn mass_properties(body: &Body) -> Result<MassProperties> {
     let tol = (body.extent() * 2e-4).max(1e-7);
     let (pos, tris): (Vec<DVec3>, Vec<[u32; 3]>) = match &body.rep {
         BodyRep::Mesh(ms) => (ms.positions.clone(), ms.triangles.clone()),
-        BodyRep::Exact(_) => {
-            let m = tessellate(body, tol)?;
-            let pos = m.positions.iter().map(|p| dv(*p)).collect();
-            (pos, m.indices.as_chunks::<3>().0.to_vec())
+        BodyRep::Exact(solid) => {
+            // The render mesh intentionally uses f32, which loses shallow features and
+            // even whole small bodies far from the origin. Measurements stay in model f64.
+            let analysis = crate::guard("mass properties tessellation", || {
+                Ok(Analysis::from_exact(&solid.solid, tol))
+            })?;
+            let mut positions = Vec::new();
+            let mut triangles = Vec::new();
+            for face in analysis.faces {
+                let base = positions.len() as u32;
+                positions.extend(face.positions);
+                triangles.extend(face.tris.into_iter().map(|t| t.map(|i| i + base)));
+            }
+            (positions, triangles)
         }
     };
     // Accumulate relative to a reference point for precision.

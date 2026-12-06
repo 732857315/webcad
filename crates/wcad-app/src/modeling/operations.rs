@@ -116,6 +116,16 @@ impl BooleanDialog {
         kind: BooleanKind,
         edit: Option<FeatureId>,
     ) -> Result<Self, String> {
+        if let Some(id) = edit {
+            let feature = ed
+                .doc
+                .part
+                .feature(id)
+                .ok_or_else(|| stale_message(ed.lang).to_owned())?;
+            if !matches!(feature.kind, FeatureKind::Boolean { .. }) {
+                return Err(ed.lang.pick("所选特征不是布尔运算，请从其参数窗口编辑。", "The selected feature is not a boolean operation; edit it in its own parameter window.").into());
+            }
+        }
         let inputs = input_bodies(ed, edit)?;
         if inputs.bodies.len() < 2 {
             return Err(ed
@@ -151,34 +161,81 @@ impl BooleanDialog {
         })
     }
 
-    pub(super) fn apply(&self, ed: &mut Editor) -> Result<FeatureId, String> {
-        self.snapshot.check(ed)?;
-        let inputs = input_bodies(ed, self.edit)?;
-        let target = self
-            .target
-            .filter(|t| inputs.body(*t).is_some())
-            .ok_or_else(|| {
-                ed.lang
-                    .pick("请选择有效的目标实体。", "Select an available target body.")
-                    .to_owned()
-            })?;
-        if self.tools.is_empty() {
-            return Err(ms(ed.lang).no_tools.into());
-        }
-        let mut seen = std::collections::HashSet::new();
-        if self
-            .tools
-            .iter()
-            .any(|tool| *tool == target || inputs.body(*tool).is_none() || !seen.insert(*tool))
-        {
-            return Err(ed
-                .lang
+    fn validate_selection(&self, inputs: &RegenResult, lang: Lang) -> Result<BodyRef, String> {
+        let target = self.target.ok_or_else(|| {
+            lang.pick(
+                "请先选择要保留结果的目标实体。",
+                "First select the target body that will hold the result.",
+            )
+            .to_owned()
+        })?;
+        if inputs.body(target).is_none() {
+            return Err(lang
                 .pick(
-                    "工具实体须存在、互不重复，且不能是目标实体。",
-                    "Tool bodies must exist, be distinct, and differ from the target.",
+                    "目标实体在此特征之前不可用，请重新选择。",
+                    "The target body is unavailable before this feature; select another target.",
                 )
                 .into());
         }
+        if self.tools.is_empty() {
+            return Err(ms(lang).no_tools.into());
+        }
+        let mut seen = std::collections::HashSet::new();
+        for tool in &self.tools {
+            if *tool == target {
+                return Err(lang
+                    .pick(
+                        "目标实体不能同时用作工具实体。",
+                        "The target body cannot also be a tool body.",
+                    )
+                    .into());
+            }
+            if inputs.body(*tool).is_none() {
+                return Err(lang.pick(
+                    format!("工具实体 #{} 在此特征之前不可用。", tool.0.0),
+                    format!(
+                        "Tool body #{} is unavailable before this feature.",
+                        tool.0.0
+                    ),
+                ));
+            }
+            if !seen.insert(*tool) {
+                return Err(lang
+                    .pick(
+                        "同一工具实体只能选择一次。",
+                        "Select each tool body only once.",
+                    )
+                    .into());
+            }
+        }
+        Ok(target)
+    }
+
+    fn separation_warning(&self, lang: Lang) -> Option<&'static str> {
+        let target = self.inputs.body(self.target?)?;
+        if self.tools.is_empty() {
+            return None;
+        }
+        let target_bounds = target.bbox();
+        let separate = |tool: &BodyRef| {
+            self.inputs.body(*tool).is_some_and(|tool| {
+                let bounds = tool.bbox();
+                let tolerance = target.extent().max(tool.extent()).max(1.0) * 1e-6;
+                (target_bounds.min - bounds.max).max_element() > tolerance
+                    || (bounds.min - target_bounds.max).max_element() > tolerance
+            })
+        };
+        match self.kind {
+            BooleanKind::Subtract if self.tools.iter().all(separate) => Some(lang.pick("所有工具都与目标分离，目标不会被切除。工具是否保留仍由下方选项决定。", "All tools are separate from the target, so no material will be cut. The option below still controls whether tools are kept.")),
+            BooleanKind::Intersect if self.tools.iter().any(separate) => Some(lang.pick("至少一个工具与目标分离，无法得到共同实体。请更换实体或调整位置。", "A tool is separate from the target, so there is no common solid. Select different bodies or adjust their positions.")),
+            _ => None,
+        }
+    }
+
+    pub(super) fn apply(&self, ed: &mut Editor) -> Result<FeatureId, String> {
+        self.snapshot.check(ed)?;
+        let inputs = input_bodies(ed, self.edit)?;
+        let target = self.validate_selection(&inputs, ed.lang)?;
         let label = match self.kind {
             BooleanKind::Union => "UNION",
             BooleanKind::Subtract => "SUBTRACT",
@@ -261,6 +318,7 @@ pub(super) fn boolean_ui(ctx: &egui::Context, ed: &mut Editor) {
         .constrain_to(ctx.content_rect())
         .vscroll(true)
         .show(ctx, |ui| {
+            let previous_selection = (dialog.kind, dialog.target, dialog.tools.clone(), dialog.keep_tools);
             ui.horizontal_wrapped(|ui| {
                 ui.label(s.operation);
                 for kind in [
@@ -271,7 +329,10 @@ pub(super) fn boolean_ui(ctx: &egui::Context, ed: &mut Editor) {
                     ui.selectable_value(&mut dialog.kind, kind, boolean_label(kind, lang));
                 }
             });
-            ui.label(s.target_body);
+            ui.label(match dialog.kind {
+                BooleanKind::Subtract => lang.pick("1. 目标实体（从中切除材料）", "1. Target body (material is cut from this)"),
+                _ => lang.pick("1. 目标实体（承载运算结果）", "1. Target body (holds the result)"),
+            });
             body_picker(
                 ui,
                 "boolean_target",
@@ -283,7 +344,12 @@ pub(super) fn boolean_ui(ctx: &egui::Context, ed: &mut Editor) {
             // A target change must not leave the same body selected as a tool.
             dialog.tools.retain(|tool| Some(*tool) != dialog.target);
             ui.separator();
-            ui.label(s.tools);
+            ui.label(lang.pick("2. 工具实体（可多选）", "2. Tool bodies (select one or more)"));
+            ui.weak(match dialog.kind {
+                BooleanKind::Union => lang.pick("把所有工具与目标合并；分离实体可作为多个壳体保留在结果中。", "Combine all tools with the target; separate bodies may remain separate shells in the result."),
+                BooleanKind::Subtract => lang.pick("从目标中依次减去所选工具；目标与工具顺序不可互换。", "Subtract each selected tool from the target; target and tool order matters."),
+                BooleanKind::Intersect => lang.pick("仅保留目标和所有工具共同重叠的体积。", "Keep only the volume shared by the target and every selected tool."),
+            });
             for body in &dialog.inputs.bodies {
                 if Some(body.id) == dialog.target {
                     continue;
@@ -300,10 +366,23 @@ pub(super) fn boolean_ui(ctx: &egui::Context, ed: &mut Editor) {
                     }
                 }
             }
+            if let Some(warning) = dialog.separation_warning(lang) {
+                ui.colored_label(ui.visuals().warn_fg_color, warning);
+            }
             ui.checkbox(&mut dialog.keep_tools, s.keep_tools);
+            ui.weak(if dialog.keep_tools {
+                lang.pick("运算后工具实体仍可见，可继续用于其他操作。", "Tool bodies remain available after the operation.")
+            } else {
+                lang.pick("运算后工具实体从活动实体中移除；其创建特征保留在历史中。", "Tool bodies are removed from active bodies; their creation features remain in history.")
+            });
+            if previous_selection != (dialog.kind, dialog.target, dialog.tools.clone(), dialog.keep_tools) {
+                dialog.error = None;
+            }
+            let selection_error = dialog.validate_selection(&dialog.inputs, lang).err();
+            if let Some(message) = &selection_error { ui.label(message); }
             error_ui(ui, &dialog.error);
             ui.horizontal(|ui| {
-                apply = ui.button(s.ok).clicked();
+                apply = ui.add_enabled(selection_error.is_none(), egui::Button::new(s.ok)).clicked();
                 cancel = ui.button(s.cancel).clicked();
             });
         });

@@ -24,6 +24,7 @@ const BOOL_TOLS: [f64; 2] = [0.01, 0.05];
 /// Operations of the exact kernel on bare solids (no naming).
 pub trait Kernel {
     /// Sweep a profile face along unit `dir`, from `-back` to `fwd`.
+    /// Distances must be finite and non-negative, with a positive finite total length.
     fn extrude(&self, face: &ProfileFace, dir: DVec3, back: f64, fwd: f64) -> Result<ExactSolid>;
     /// Revolve a profile face about the axis through `origin` along `axis` by `angle` (radians,
     /// sign = right-hand rule, |angle| ≥ 2π is a full revolution).
@@ -100,10 +101,15 @@ impl Kernel for MtKernel {
         let len = back + fwd;
         let dir = dir
             .try_normalize()
+            .filter(|dir| dir.is_finite())
             .ok_or_else(|| Error::Invalid("zero extrude direction".into()))?;
-        if !(back.is_finite() && fwd.is_finite()) || len.is_nan() || len <= 1e-9 {
+        if !(back.is_finite() && fwd.is_finite() && len.is_finite())
+            || back < 0.0
+            || fwd < 0.0
+            || len <= 1e-9
+        {
             return Err(Error::Invalid(format!(
-                "extrude length must be positive (got {len})"
+                "extrude distances must be finite and non-negative, with positive total length (got back={back}, forward={fwd})"
             )));
         }
         guard("extrude", || {
@@ -672,7 +678,7 @@ pub(crate) fn primitive_body(
 #[derive(Clone, Debug)]
 pub struct BoolOutcome {
     pub body: Body,
-    /// Set when the exact kernel failed and the result is a mesh-only body.
+    /// Set for mesh fallback or an operation that removed no measurable material.
     pub warning: Option<String>,
 }
 
@@ -696,8 +702,8 @@ fn plausible(kind: BooleanKind, va: f64, vb: f64, vr: f64) -> bool {
 }
 
 /// Boolean `target (kind) tool` with the architecture's policy: exact at 0.01, retry at 0.05 and
-/// with swapped operands where valid, then each alternative tool in `tools` (e.g. an overshooting
-/// cutter), finally the mesh kernel (result is mesh-only, with a warning).
+/// with swapped operands where valid, then each explicitly supplied alternative tool in `tools`,
+/// finally the mesh kernel (result is mesh-only, with a warning).
 ///
 /// The result keeps `target.id`; faces inherit names from both operands, new faces are
 /// `Derived { index }` of `feature`.
@@ -719,7 +725,10 @@ pub fn boolean_bodies(
                 b.source = feature;
                 return Ok(BoolOutcome {
                     body: b,
-                    warning: None,
+                    warning: Some(
+                        "cut did not remove material: the tool does not intersect the target"
+                            .into(),
+                    ),
                 });
             }
             BooleanKind::Intersect => {
@@ -768,9 +777,12 @@ pub fn boolean_bodies(
                     match r {
                         Ok(r) => match named_result(target, tool, kind, feature, r) {
                             Ok(body) if plausible(kind, va, vb, body.approx_volume()) => {
+                                let unchanged_cut = kind == BooleanKind::Subtract
+                                    && (va - body.approx_volume()).abs()
+                                        <= 64.0 * f64::EPSILON * va.abs();
                                 return Ok(BoolOutcome {
                                     body,
-                                    warning: None,
+                                    warning: unchanged_cut.then(|| "cut did not remove measurable material; check the profile, depth and direction".into()),
                                 });
                             }
                             Ok(body) => {

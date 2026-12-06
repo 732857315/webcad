@@ -9,7 +9,7 @@ use wcad_doc::{
     AxisRef, BodyOp, BodyRef, BooleanKind, EdgeRef, Extent, Feature, FeatureId, FeatureKind, Part,
     PlaneRef, ProfileRef, TopoName, TopoTag,
 };
-use wcad_geom2d::{Curve2, Region};
+use wcad_geom2d::{Curve, Curve2, Region};
 use wcad_math::{BBox2, DAffine3, DMat3, DVec3, Plane};
 use wcad_sketch::{SkEntityId, SkGeom};
 
@@ -433,7 +433,7 @@ impl Ctx<'_> {
             plane.normal()
         };
         let is_cut = matches!(op, BodyOp::Cut { .. } | BodyOp::Intersect { .. });
-        let (mut back, mut fwd) = match *extent {
+        let (back, fwd) = match *extent {
             Extent::Blind { distance } => {
                 let d = finite(distance, "extrude distance")?;
                 if d < 0.0 {
@@ -445,15 +445,26 @@ impl Ctx<'_> {
                 let d = finite(distance, "extrude distance")?.abs();
                 (d * 0.5, d * 0.5)
             }
-            Extent::TwoSided { forward, backward } => (
-                finite(backward, "extrude distance")?,
-                finite(forward, "extrude distance")?,
-            ),
-            Extent::ThroughAll => {
-                let mut bb = wcad_math::BBox3::EMPTY;
-                for b in &st.bodies {
-                    bb = bb.union(&b.bbox());
+            Extent::TwoSided { forward, backward } => {
+                let forward = finite(forward, "forward extrude distance")?;
+                let backward = finite(backward, "backward extrude distance")?;
+                if forward < 0.0 || backward < 0.0 {
+                    return Err(Error::Invalid(
+                        "two-sided extrude distances must be non-negative; use Reverse to change direction".into(),
+                    ));
                 }
+                (backward, forward)
+            }
+            Extent::ThroughAll => {
+                // A combine feature acts on one target. Other bodies must not change its
+                // depth or inflate its boolean tolerance simply by existing in the part.
+                let bb = if matches!(op, BodyOp::NewBody) {
+                    st.bodies
+                        .iter()
+                        .fold(wcad_math::BBox3::EMPTY, |bb, body| bb.union(&body.bbox()))
+                } else {
+                    st.bodies[self.op_target(op, st)?].bbox()
+                };
                 if bb.is_empty() {
                     return Err(Error::Invalid("Through All needs an existing body".into()));
                 }
@@ -481,46 +492,16 @@ impl Ctx<'_> {
                 }
             }
         };
-        if (back + fwd).is_nan() || back + fwd <= 0.0 {
-            return Err(Error::Invalid("extrude length must be positive".into()));
+        if !(back + fwd).is_finite() || back + fwd <= 0.0 {
+            return Err(Error::Invalid(
+                "extrude length must be finite and positive".into(),
+            ));
         }
         let (tool, w) = extrude_body(feature, &profiles, dir, back, fwd)?;
         self.warn(w);
-        let mut tools = vec![tool];
-        // Flush faces: an alternative tool that overshoots (cut) or sinks into (join) the target.
-        if !matches!(op, BodyOp::NewBody)
-            && let Ok(target) = self.op_target(op, st)
-        {
-            let t = &st.bodies[target];
-            let ov = t.extent() * 1e-3;
-            let tol = t.extent() * 1e-7 + 1e-9;
-            let (mut start_flush, mut end_flush) = (false, false);
-            for f in &t.faces {
-                if let SurfaceKind::Plane { plane: fp } = &f.kind
-                    && fp.normal().dot(dir).abs() > 1.0 - 1e-9
-                {
-                    let d = (fp.origin - plane.origin).dot(dir);
-                    start_flush |= (d + back).abs() < tol;
-                    end_flush |= (d - fwd).abs() < tol;
-                }
-            }
-            if start_flush || end_flush {
-                if start_flush {
-                    back += ov;
-                }
-                if end_flush && is_cut {
-                    fwd += ov;
-                }
-                if let Ok((alt, _)) = extrude_body(feature, &profiles, dir, back, fwd) {
-                    if is_cut {
-                        tools.insert(0, alt);
-                    } else {
-                        tools.push(alt);
-                    }
-                }
-            }
-        }
-        self.body_op(feature, op, tools, st)
+        // Retry the boolean with the requested geometry. Lengthening a flush tool can
+        // remove an unintended thin layer or add material outside the selected profile.
+        self.body_op(feature, op, vec![tool], st)
     }
 
     fn op_target(&self, op: &BodyOp, st: &State) -> Result<usize> {
@@ -641,21 +622,7 @@ impl Ctx<'_> {
         let list: Vec<Curve2> = curves.into_iter().map(|(_, c)| c).collect();
         let mut bb = BBox2::EMPTY;
         for c in &list {
-            match c {
-                Curve2::Line(l) => {
-                    bb.include(l.a);
-                    bb.include(l.b);
-                }
-                Curve2::Circle(ci) => {
-                    bb.include(ci.c - wcad_math::DVec2::splat(ci.r));
-                    bb.include(ci.c + wcad_math::DVec2::splat(ci.r));
-                }
-                Curve2::Arc(a) => {
-                    bb.include(a.c - wcad_math::DVec2::splat(a.r));
-                    bb.include(a.c + wcad_math::DVec2::splat(a.r));
-                }
-                _ => {}
-            }
+            bb = bb.union(&c.bbox());
         }
         let tol = (bb.size().length() * 1e-7).max(1e-9);
         let mut regions = wcad_geom2d::find_regions(&list, tol);

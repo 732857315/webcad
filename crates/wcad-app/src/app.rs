@@ -41,6 +41,9 @@ pub struct WebCadApp {
     pub view2d: View2d,
     pub view3d: View3d,
     pub workspace: Workspace,
+    electronics: crate::electronics::ElectronicsEditor,
+    automation: crate::automation::AutomationPanel,
+    show_automation: bool,
     ribbon_tab: RibbonTab,
     left_tab: &'static str,
     cmd_input: String,
@@ -93,6 +96,13 @@ impl WebCadApp {
                     );
                     self.recovery = None;
                 }
+                "eda_demo" => {
+                    self.ed.doc.transact("Electronics demo", |tx| {
+                        *tx.electronics_mut() = wcad_doc::electronics::Electronics::demo();
+                    });
+                    self.set_workspace(Workspace::Schematic);
+                    self.recovery = None;
+                }
                 "lang" => {
                     self.settings.lang = if v.eq_ignore_ascii_case("en") {
                         Lang::En
@@ -108,10 +118,11 @@ impl WebCadApp {
                     }
                 }
                 "ws" => {
-                    self.set_workspace(if v.eq_ignore_ascii_case("3d") {
-                        Workspace::Modeling
-                    } else {
-                        Workspace::Drafting
+                    self.set_workspace(match v.to_ascii_lowercase().as_str() {
+                        "3d" => Workspace::Modeling,
+                        "schematic" => Workspace::Schematic,
+                        "pcb" => Workspace::Pcb,
+                        _ => Workspace::Drafting,
                     });
                 }
                 "cmd" => {
@@ -154,6 +165,9 @@ impl WebCadApp {
             view2d: View2d::default(),
             view3d: View3d::default(),
             workspace: Workspace::Drafting,
+            electronics: Default::default(),
+            automation: Default::default(),
+            show_automation: false,
             ribbon_tab: RibbonTab::Draw,
             left_tab: "layers",
             cmd_input: String::new(),
@@ -192,6 +206,8 @@ impl WebCadApp {
         path: Option<std::path::PathBuf>,
     ) {
         self.ed.set_document(doc);
+        self.electronics = Default::default();
+        self.automation = Default::default();
         self.doc_name = name;
         self.doc_path = path;
         self.view2d.fit_pending = true;
@@ -212,6 +228,7 @@ impl WebCadApp {
     /// The whole UI for one frame (window-independent; used by `eframe::App::ui` and tests).
     pub fn frame_ui(&mut self, ui: &mut egui::Ui) {
         let ctx = ui.ctx().clone();
+        self.ed.workspace = self.workspace;
         self.ed.lang = self.settings.lang;
         if self.applied_theme != Some(self.settings.theme) {
             ctx.set_visuals(match self.settings.theme {
@@ -231,6 +248,8 @@ impl WebCadApp {
             }
         }
 
+        #[cfg(target_arch = "wasm32")]
+        crate::automation_web::drain(&ctx, &mut self.ed);
         self.handle_platform_events();
         self.handle_dropped_files(&ctx);
         self.handle_shortcuts(&ctx);
@@ -246,19 +265,21 @@ impl WebCadApp {
         }
 
         egui::Panel::top("menu_bar").show(ui, |ui| self.menu_bar(ui, narrow));
-        egui::Panel::top("ribbon").show(ui, |ui| self.ribbon(ui, narrow));
+        if !self.workspace.is_electronics() {
+            egui::Panel::top("ribbon").show(ui, |ui| self.ribbon(ui, narrow));
+        }
         egui::Panel::bottom("status_bar").show(ui, |ui| self.status_bar(ui, narrow));
         egui::Panel::bottom("command_line")
             .resizable(true)
             .default_size(96.0)
             .show(ui, |ui| self.command_line(ui));
-        if self.settings.left_panel {
+        if self.settings.left_panel && !self.workspace.is_electronics() {
             egui::Panel::left("left_dock")
                 .resizable(true)
                 .default_size(if narrow { width * 0.6 } else { 250.0 })
                 .show(ui, |ui| self.dock(ui, Dock::Left));
         }
-        if self.settings.right_panel {
+        if self.settings.right_panel && !self.workspace.is_electronics() {
             egui::Panel::right("right_dock")
                 .resizable(true)
                 .default_size(if narrow { width * 0.6 } else { 260.0 })
@@ -267,6 +288,10 @@ impl WebCadApp {
         egui::CentralPanel::no_frame().show(ui, |ui| {
             let theme = self.settings.theme;
             match self.workspace {
+                Workspace::Schematic | Workspace::Pcb => {
+                    self.electronics
+                        .show(ui, &mut self.ed, self.workspace == Workspace::Pcb);
+                }
                 Workspace::Drafting => self.view2d.show(ui, &mut self.ed, self.gpu.as_mut(), theme),
                 Workspace::Modeling => {
                     let hooks: Vec<_> = self.registry.view3d_hooks().to_vec();
@@ -286,6 +311,17 @@ impl WebCadApp {
         // Requests raised by the viewport or hooks (e.g. clicks that finished ZOOM).
         self.handle_requests(&ctx);
         self.dialogs(&ctx);
+        egui::Window::new(if self.settings.lang == Lang::Zh {
+            "AI 协同编辑"
+        } else {
+            "AI collaboration"
+        })
+        .open(&mut self.show_automation)
+        .default_size([720.0, 560.0])
+        .resizable(true)
+        .show(&ctx, |ui| {
+            crate::automation::panel(ui, &mut self.ed, &mut self.automation)
+        });
         self.hovered_files_overlay(&ctx);
         self.autosave(&ctx);
         self.persist_settings();
@@ -301,6 +337,7 @@ impl WebCadApp {
         let consume = |s: KeyboardShortcut| ctx.input_mut(|i| i.consume_shortcut(&s));
         if consume(sc(Modifiers::NONE, Key::Escape)) {
             self.ed.escape();
+            self.electronics.cancel();
             self.cmd_input.clear();
             ctx.data_mut(|data| {
                 data.insert_temp(egui::Id::new(crate::modeling::CANCEL_DIALOGS), true);
@@ -355,6 +392,9 @@ impl WebCadApp {
                 || consume(sc(Modifiers::COMMAND | Modifiers::SHIFT, Key::Z))
             {
                 self.ed.redo();
+            }
+            if self.workspace.is_electronics() && !cmd_focused {
+                return;
             }
             if consume(sc(Modifiers::COMMAND, Key::A)) {
                 self.ed.select_all();
@@ -513,11 +553,13 @@ impl WebCadApp {
                 AppRequest::ZoomExtents => match self.workspace {
                     Workspace::Drafting => self.view2d.zoom_extents(&self.ed),
                     Workspace::Modeling => self.view3d.fit_pending = true,
+                    Workspace::Schematic | Workspace::Pcb => self.electronics.fit(),
                 },
                 AppRequest::ZoomWindow(b) => self.view2d.zoom_window(&b),
                 AppRequest::New => self.guard(Pending::New, ctx),
                 AppRequest::Open => self.guard(Pending::Open, ctx),
                 AppRequest::LoadDemo => self.guard(Pending::Demo, ctx),
+                AppRequest::ShowAutomation => self.show_automation = true,
                 AppRequest::Save => self.save(ctx, false),
                 AppRequest::SaveAs => self.save(ctx, true),
                 AppRequest::Import => platform::open_file(
@@ -615,6 +657,13 @@ impl WebCadApp {
     }
 
     fn export(&mut self, ctx: &egui::Context, f: ExportFormat) {
+        if self.workspace.is_electronics() {
+            self.ed.error(self.settings.lang.pick(
+                "电路图与 PCB 请保存为 .wcad 或 .wcadz；图形导出仅支持二维绘图。",
+                "Save electronics as .wcad or .wcadz; graphics export supports the 2D drawing only.",
+            ));
+            return;
+        }
         let dark = self.settings.theme == Theme::Dark && f == ExportFormat::Svg;
         let s = self.s();
         match files::export_bytes(&self.ed.doc, f, dark) {
@@ -719,11 +768,14 @@ impl WebCadApp {
         if self.workspace == workspace {
             return;
         }
-        if workspace == Workspace::Modeling && self.ed.has_tool() {
+        self.electronics.cancel();
+        if workspace != Workspace::Drafting && self.ed.has_tool() {
             self.ed.escape();
         }
         self.workspace = workspace;
+        self.ed.workspace = workspace;
         match workspace {
+            Workspace::Schematic | Workspace::Pcb => {}
             Workspace::Drafting => {
                 self.ribbon_tab = RibbonTab::Draw;
                 self.left_tab = "layers";
@@ -776,13 +828,22 @@ impl WebCadApp {
                     ui.close();
                 }
                 ui.menu_button(s.export, |ui| {
+                    if self.workspace.is_electronics() {
+                        ui.label(self.settings.lang.pick(
+                            "电路图与 PCB 请使用保存 (.wcad / .wcadz)。",
+                            "Use Save (.wcad / .wcadz) for electronics.",
+                        ));
+                    }
                     for (label, f) in [
                         (s.export_dxf, ExportFormat::Dxf),
                         (s.export_dwg, ExportFormat::Dwg),
                         (s.export_svg, ExportFormat::Svg),
                         (s.export_pdf, ExportFormat::Pdf),
                     ] {
-                        if ui.button(label).clicked() {
+                        if ui
+                            .add_enabled(!self.workspace.is_electronics(), egui::Button::new(label))
+                            .clicked()
+                        {
                             self.ed.requests.push(AppRequest::Export(f));
                             ui.close();
                         }
@@ -865,10 +926,26 @@ impl WebCadApp {
                 ui.label(s.workspace);
                 ui.radio_value(&mut workspace, Workspace::Drafting, s.workspace_drafting);
                 ui.radio_value(&mut workspace, Workspace::Modeling, s.workspace_modeling);
+                ui.radio_value(
+                    &mut workspace,
+                    Workspace::Schematic,
+                    if self.settings.lang == Lang::Zh {
+                        "电路图"
+                    } else {
+                        "Schematic"
+                    },
+                );
+                ui.radio_value(&mut workspace, Workspace::Pcb, "PCB");
+                if ui.button("AI").clicked() {
+                    self.show_automation = true;
+                    ui.close();
+                }
                 ui.separator();
-                ui.checkbox(&mut self.settings.left_panel, s.show_left);
-                ui.checkbox(&mut self.settings.right_panel, s.show_right);
-                ui.checkbox(&mut self.settings.ribbon_labels, s.show_ribbon_labels);
+                ui.add_enabled_ui(!workspace.is_electronics(), |ui| {
+                    ui.checkbox(&mut self.settings.left_panel, s.show_left);
+                    ui.checkbox(&mut self.settings.right_panel, s.show_right);
+                    ui.checkbox(&mut self.settings.ribbon_labels, s.show_ribbon_labels);
+                });
                 if ui
                     .checkbox(&mut self.ed.draft.show_lineweights, s.lineweight_display)
                     .changed()
@@ -899,6 +976,25 @@ impl WebCadApp {
                 }
             });
             ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                if !narrow {
+                    if ui
+                        .button("AI")
+                        .on_hover_text("AI collaboration / AI 协同编辑")
+                        .clicked()
+                    {
+                        self.show_automation = true;
+                    }
+                    ui.selectable_value(&mut workspace, Workspace::Pcb, "PCB");
+                    ui.selectable_value(
+                        &mut workspace,
+                        Workspace::Schematic,
+                        if self.settings.lang == Lang::Zh {
+                            "电路图"
+                        } else {
+                            "Schematic"
+                        },
+                    );
+                }
                 ui.selectable_value(
                     &mut workspace,
                     Workspace::Modeling,
@@ -911,21 +1007,23 @@ impl WebCadApp {
                 );
                 if !narrow {
                     ui.separator();
-                    if ui
-                        .selectable_label(self.settings.right_panel, "▣")
-                        .on_hover_text(s.properties)
-                        .clicked()
-                    {
-                        self.settings.right_panel = !self.settings.right_panel;
+                    if !workspace.is_electronics() {
+                        if ui
+                            .selectable_label(self.settings.right_panel, "▣")
+                            .on_hover_text(s.properties)
+                            .clicked()
+                        {
+                            self.settings.right_panel = !self.settings.right_panel;
+                        }
+                        if ui
+                            .selectable_label(self.settings.left_panel, "☰")
+                            .on_hover_text(s.layers)
+                            .clicked()
+                        {
+                            self.settings.left_panel = !self.settings.left_panel;
+                        }
+                        ui.separator();
                     }
-                    if ui
-                        .selectable_label(self.settings.left_panel, "☰")
-                        .on_hover_text(s.layers)
-                        .clicked()
-                    {
-                        self.settings.left_panel = !self.settings.left_panel;
-                    }
-                    ui.separator();
                     if ui
                         .add_enabled(self.ed.doc.can_redo(), egui::Button::new("⟳").frame(false))
                         .on_hover_text(s.redo)
@@ -1137,6 +1235,24 @@ impl WebCadApp {
     fn status_bar(&mut self, ui: &mut egui::Ui, narrow: bool) {
         let s = self.s();
         ui.horizontal(|ui| {
+            if self.workspace.is_electronics() {
+                ui.label(if self.workspace == Workspace::Pcb {
+                    "PCB · mm"
+                } else {
+                    "Schematic / 电路图 · mm"
+                });
+                ui.separator();
+                ui.label(format!(
+                    "{} components · {} nets · rev {}",
+                    self.ed.doc.electronics.components.len(),
+                    self.ed.doc.electronics.nets.len(),
+                    self.ed.doc.revision()
+                ));
+                if ui.button("AI").clicked() {
+                    self.show_automation = true;
+                }
+                return;
+            }
             let dec = self.ed.doc.drawing.tables.settings.display_decimals.min(8) as usize;
             let coords = match (self.workspace, self.ed.cursor) {
                 (Workspace::Drafting, Some(c)) => {
@@ -1396,6 +1512,67 @@ mod tests {
     }
 
     #[test]
+    fn electronics_workspaces_and_collaboration_render_and_round_trip() {
+        let (mut app, ctx) = app();
+        app.apply_startup_query("eda_demo&ws=pcb");
+        assert_eq!(app.workspace, Workspace::Pcb);
+        let original = app.ed.doc.electronics.clone();
+        assert!(!original.components.is_empty());
+        for lang in Lang::ALL {
+            app.settings.lang = lang;
+            for workspace in [Workspace::Schematic, Workspace::Pcb] {
+                app.set_workspace(workspace);
+                for size in [egui::vec2(1280.0, 800.0), egui::vec2(390.0, 800.0)] {
+                    let out = run_app_frames(&mut app, &ctx, 2, size);
+                    assert!(!out.shapes.is_empty());
+                    assert_eq!(
+                        app.ed.doc.electronics, original,
+                        "rendering must not mutate data"
+                    );
+                }
+            }
+        }
+        app.ed.run_command("AIWORKSPACE");
+        run_app_frames(&mut app, &ctx, 2, egui::vec2(1280.0, 800.0));
+        assert!(app.show_automation);
+        let bytes = files::save_native(&app.ed.doc, true).unwrap();
+        let restored = files::load_bytes("circuit.wcadz", &bytes).unwrap();
+        assert_eq!(restored.doc.electronics, original);
+        app.ed.undo();
+        assert!(app.ed.doc.electronics.components.is_empty());
+        app.ed.redo();
+        assert_eq!(app.ed.doc.electronics, original);
+    }
+
+    #[test]
+    fn electronics_export_does_not_silently_export_an_empty_cad_drawing() {
+        let (mut app, ctx) = app();
+        app.apply_startup_query("eda_demo&ws=pcb");
+        let revision = app.ed.doc.revision();
+        app.export(&ctx, ExportFormat::Svg);
+        assert_eq!(app.ed.log.last().unwrap().kind, LogKind::Error);
+        assert!(app.ed.log.last().unwrap().text.contains(".wcad"));
+        assert_eq!(app.ed.doc.revision(), revision);
+    }
+
+    #[test]
+    fn electronics_commands_and_json_are_available_without_a_window() {
+        let (mut app, ctx) = app();
+        app.ed.submit("SCHEMATIC");
+        run_app_frames(&mut app, &ctx, 1, egui::vec2(1280.0, 800.0));
+        assert_eq!(app.workspace, Workspace::Schematic);
+        app.ed.submit("PCB");
+        run_app_frames(&mut app, &ctx, 1, egui::vec2(1280.0, 800.0));
+        assert_eq!(app.workspace, Workspace::Pcb);
+        app.ed.submit(r#"AI {"action":"snapshot"}"#);
+        let output: serde_json::Value =
+            serde_json::from_str(&app.ed.log.last().unwrap().text).unwrap();
+        assert_eq!(output["action"], "snapshot");
+        assert_eq!(output["revision"], app.ed.doc.revision());
+        assert_eq!(output["electronics"]["components"], serde_json::json!({}));
+    }
+
+    #[test]
     fn mobile_menu_labels_remain_visible_and_do_not_overlap() {
         for lang in [Lang::Zh, Lang::En] {
             for width in [320.0, 390.0] {
@@ -1543,6 +1720,134 @@ mod tests {
         app.ed.undo();
         assert!(app.ed.doc.part.features.is_empty());
         assert_eq!(app.ed.doc.drawing.entities.len(), 1);
+    }
+
+    #[test]
+    fn extrude_preview_button_is_non_mutating_invalidates_and_matches_create() {
+        let (mut app, ctx) = app();
+        app.settings.lang = Lang::En;
+        for command in ["RECTANG", "0,0", "20,10"] {
+            app.ed.submit(command);
+        }
+        app.ed.select_all();
+        app.ed.doc.clear_history();
+        let source_id = app.ed.selection.to_vec()[0];
+        let size = egui::vec2(1280.0, 1000.0);
+        let contains = |output: &egui::FullOutput, text: &str| {
+            output.shapes.iter().any(|shape| {
+                matches!(&shape.shape,
+                egui::Shape::Text(t) if t.galley.job.text.contains(text))
+            })
+        };
+        let click = |app: &mut WebCadApp, label: &str| {
+            let output = run_app_frames(app, &ctx, 3, size);
+            let position = output
+                .shapes
+                .iter()
+                .find_map(|shape| match &shape.shape {
+                    egui::Shape::Text(t) if t.galley.job.text == label => {
+                        Some(t.pos + t.galley.size() * 0.5)
+                    }
+                    _ => None,
+                })
+                .unwrap_or_else(|| panic!("profile dialog button {label:?} must be reachable"));
+            for pressed in [true, false] {
+                run_app_frame_with(
+                    app,
+                    &ctx,
+                    size,
+                    vec![
+                        egui::Event::PointerMoved(position),
+                        egui::Event::PointerButton {
+                            pos: position,
+                            button: egui::PointerButton::Primary,
+                            pressed,
+                            modifiers: egui::Modifiers::NONE,
+                        },
+                    ],
+                );
+            }
+            run_app_frames(app, &ctx, 3, size)
+        };
+        let saved = wcad_doc::file::to_json(&app.ed.doc, false).unwrap();
+        let ids = app.ed.doc.ids().clone();
+        let revision = app.ed.doc.revision();
+        app.ed.run_command("EXTRUDE");
+        let output = click(&mut app, "Preview result");
+        assert!(contains(&output, "Result preview (not created)"));
+        assert!(contains(&output, "20.0000 × 10.0000 × 10.0000"));
+        assert_eq!(wcad_doc::file::to_json(&app.ed.doc, false).unwrap(), saved);
+        assert_eq!(app.ed.doc.ids(), &ids);
+        assert_eq!(app.ed.doc.revision(), revision);
+        assert!(!app.ed.doc.can_undo() && !app.ed.doc.can_redo());
+
+        // Keep the same selected entity ID while changing its geometry, as an AI edit would.
+        app.ed.doc.transact("resize selected source", |tx| {
+            assert!(tx.modify(source_id, |entity| {
+                let wcad_doc::EntityKind::Polyline(polyline) = &mut entity.kind else {
+                    panic!("rectangle must be a closed polyline");
+                };
+                for vertex in &mut polyline.verts {
+                    vertex.p.x *= 1.5;
+                }
+            }));
+        });
+        app.ed.pump();
+        app.ed.doc.clear_history();
+        let edited = wcad_doc::file::to_json(&app.ed.doc, false).unwrap();
+        let edited_revision = app.ed.doc.revision();
+        let output = run_app_frames(&mut app, &ctx, 3, size);
+        assert!(
+            !contains(&output, "Result preview (not created)"),
+            "changed source geometry must invalidate the old preview"
+        );
+        let output = click(&mut app, "Preview result");
+        assert!(contains(&output, "Result preview (not created)"));
+        assert!(contains(&output, "30.0000 × 10.0000 × 10.0000"));
+        assert_eq!(wcad_doc::file::to_json(&app.ed.doc, false).unwrap(), edited);
+        assert_eq!(app.ed.doc.ids(), &ids);
+        assert_eq!(app.ed.doc.revision(), edited_revision);
+        assert!(!app.ed.doc.can_undo());
+
+        run_app_frame_with(
+            &mut app,
+            &ctx,
+            size,
+            vec![egui::Event::Key {
+                key: egui::Key::Escape,
+                physical_key: None,
+                pressed: true,
+                repeat: false,
+                modifiers: egui::Modifiers::NONE,
+            }],
+        );
+        let output = run_app_frames(&mut app, &ctx, 3, size);
+        assert!(!contains(&output, "Result preview (not created)"));
+        assert!(!contains(&output, "Preview result"));
+        assert_eq!(wcad_doc::file::to_json(&app.ed.doc, false).unwrap(), edited);
+        assert_eq!(app.ed.doc.ids(), &ids);
+        assert_eq!(app.ed.doc.revision(), edited_revision);
+        assert!(!app.ed.doc.can_undo());
+
+        // Escape also clears the drafting selection through the normal application shortcut.
+        app.ed.select_all();
+        app.ed.run_command("EXTRUDE");
+        let output = click(&mut app, "Preview result");
+        assert!(contains(&output, "30.0000 × 10.0000 × 10.0000"));
+        click(&mut app, "Create");
+        assert_eq!(app.ed.doc.part.features.len(), 2);
+        assert_eq!(app.view3d.regen.bodies.len(), 1);
+        let body = &app.view3d.regen.bodies[0];
+        assert!((body.bbox().size() - wcad_math::DVec3::new(30.0, 10.0, 10.0)).length() < 1e-7);
+        assert!((body.approx_volume() - 3000.0).abs() < 1e-6);
+        assert_eq!(app.ed.doc.revision(), edited_revision + 1);
+        app.ed.undo();
+        assert!(app.ed.doc.part.features.is_empty());
+        assert_eq!(app.ed.doc.drawing.entities.len(), 1);
+        assert!(
+            !app.ed.doc.can_undo(),
+            "preview and Create must add only one undo entry"
+        );
     }
 
     #[test]

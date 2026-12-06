@@ -274,12 +274,12 @@ fn loop_segs(lp: &Loop, tol: f64) -> Result<Vec<(Seg, usize)>> {
     let src = |i: usize| lp.sources.get(i).copied().unwrap_or(i);
     let expanded: Vec<(Vec<Seg>, bool)> = lp.curves.iter().map(curve_segs).collect();
     if n == 1 {
-        let (segs, closed) = &expanded[0];
+        let (segs, _) = &expanded[0];
         let first = segs
             .first()
             .ok_or_else(|| Error::Invalid("empty curve".into()))?;
         let last = segs.last().unwrap_or(first);
-        if !*closed && first.start().distance(last.end()) > tol {
+        if first.start().distance(last.end()) > tol {
             return Err(Error::Invalid("profile loop is not closed".into()));
         }
         return Ok(segs.iter().map(|s| (s.clone(), src(0))).collect());
@@ -299,6 +299,7 @@ fn loop_segs(lp: &Loop, tol: f64) -> Result<Vec<(Seg, usize)>> {
     let d_start = s0.distance(sl).min(s0.distance(el));
     let d_end = e0.distance(sl).min(e0.distance(el));
     let mut p = if d_start <= d_end { s0 } else { e0 };
+    let start = p;
     let mut out = Vec::new();
     for (i, (segs, _)) in expanded.iter().enumerate() {
         let (s, e) = ends[i];
@@ -317,13 +318,20 @@ fn loop_segs(lp: &Loop, tol: f64) -> Result<Vec<(Seg, usize)>> {
             p = s;
         }
     }
+    let gap = p.distance(start);
+    if gap > tol {
+        return Err(Error::Invalid(format!(
+            "profile loop has a closing gap of {gap:.3e}"
+        )));
+    }
     Ok(out)
 }
 
 fn signed_area(poly: &[DVec2]) -> f64 {
     let n = poly.len();
+    let origin = poly.first().copied().unwrap_or(DVec2::ZERO);
     (0..n)
-        .map(|i| wcad_math::cross2(poly[i], poly[(i + 1) % n]))
+        .map(|i| wcad_math::cross2(poly[i] - origin, poly[(i + 1) % n] - origin))
         .sum::<f64>()
         * 0.5
 }
@@ -603,15 +611,8 @@ pub(crate) fn orient_face(mut face: Face, dir: DVec3) -> Face {
 }
 
 fn region_size(r: &Region) -> f64 {
-    let mut b = wcad_math::BBox2::EMPTY;
-    for c in r.outer.curves.iter() {
-        for (s, _) in curve_segs(c).0.iter().map(|s| (s, ())) {
-            b.include(s.start());
-            b.include(s.end());
-            b.include(s.at(0.5));
-        }
-    }
-    b.size().length().max(1e-9)
+    // True extrema matter for complete circles and for shallow arcs on large supporting circles.
+    r.outer.bbox().size().length().max(1e-9)
 }
 
 /// Flattened outer loop of a region (plane coordinates, CCW or as given).
@@ -929,4 +930,78 @@ pub(crate) fn merge_regions(regions: &[&Region]) -> Option<Vec<Region>> {
         out[owner].holes.push(to_loop(&loops[h]));
     }
     (!out.is_empty()).then_some(out)
+}
+
+#[cfg(test)]
+mod boundary_tests {
+    use super::*;
+    use wcad_geom2d::{Circle2, Line2};
+
+    fn loop_from(points: &[DVec2], close: bool) -> Loop {
+        let count = if close {
+            points.len()
+        } else {
+            points.len() - 1
+        };
+        Loop {
+            curves: (0..count)
+                .map(|i| Curve2::Line(Line2::new(points[i], points[(i + 1) % points.len()])))
+                .collect(),
+            sources: (0..count).collect(),
+        }
+    }
+
+    #[test]
+    fn open_profile_chain_is_not_implicitly_closed() {
+        let lp = loop_from(
+            &[
+                DVec2::ZERO,
+                DVec2::new(2.0, 0.0),
+                DVec2::new(2.0, 2.0),
+                DVec2::new(0.0, 1.0),
+            ],
+            false,
+        );
+        assert!(
+            loop_segs(&lp, 1e-7).is_err(),
+            "the final endpoint must meet the first one"
+        );
+        assert!(
+            build_profile_face(
+                &Plane::XY,
+                &Region {
+                    outer: lp,
+                    holes: vec![]
+                },
+                &|i| SkEntityId(i as u32)
+            )
+            .is_err()
+        );
+    }
+
+    #[test]
+    fn profile_area_is_independent_of_drawing_origin() {
+        let rectangle = [
+            DVec2::ZERO,
+            DVec2::new(4.0, 0.0),
+            DVec2::new(4.0, 3.0),
+            DVec2::new(0.0, 3.0),
+        ];
+        for origin in [DVec2::ZERO, DVec2::splat(1e9), DVec2::new(-1e9, 1e9)] {
+            let points = rectangle.map(|p| p + origin);
+            assert_eq!(signed_area(&points), 12.0);
+        }
+    }
+
+    #[test]
+    fn full_circle_profile_size_includes_vertical_extrema() {
+        let region = Region {
+            outer: Loop {
+                curves: vec![Curve2::Circle(Circle2::new(DVec2::ZERO, 3.0))],
+                sources: vec![0],
+            },
+            holes: vec![],
+        };
+        assert!((region_size(&region) - 6.0 * 2.0_f64.sqrt()).abs() < 1e-12);
+    }
 }

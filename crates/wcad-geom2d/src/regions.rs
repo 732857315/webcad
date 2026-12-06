@@ -14,7 +14,7 @@ use wcad_math::{BBox2, DVec2, cross2};
 
 use crate::bulge::PolySegment;
 use crate::curve::Curve;
-use crate::curves::{Arc2, Curve2};
+use crate::curves::{Arc2, Circle2, Curve2};
 use crate::intersect::{default_tol, intersect_tol};
 use crate::numeric::SafeClamp;
 use crate::numeric::integrate;
@@ -215,15 +215,92 @@ fn loop_polygon(curves: &[Curve2], tol: f64) -> Vec<DVec2> {
     pts
 }
 
-/// Even-odd containment of `p` in the closed chain `curves` (flattened with a tolerance relative
-/// to the chain's size).
+/// Even-odd containment of `p` in the closed chain `curves`. Complete circular loops use an
+/// analytic radial test; other loops are flattened with a size- and query-relative tolerance.
 pub fn point_in_loop(curves: &[Curve2], p: DVec2) -> bool {
+    if let Some(circle) = circular_loop(curves) {
+        return p.distance(circle.c) < circle.r;
+    }
     let bb = curves.iter().fold(BBox2::EMPTY, |b, c| b.union(&c.bbox()));
     if !bb.contains(p) {
         return false;
     }
-    let tol = (bb.size().length() * 1e-6).max(1e-12);
+    let tol = containment_tolerance(curves, p, (bb.size().length() * 1e-6).max(1e-12));
     point_in_polygon(&loop_polygon(curves, tol), p)
+}
+
+// The arrangement splits an untouched circle into arcs; reversed arcs are stored as bulge
+// polylines. Recognize those representations too, so topology and containment never depend on
+// the flattening segment cap for a complete circular boundary. Endpoint and supporting-circle
+// checks use only roundoff slack, not the much larger modelling/merging tolerance.
+fn circular_loop(curves: &[Curve2]) -> Option<Circle2> {
+    if let [Curve2::Circle(circle)] = curves {
+        return (circle.c.is_finite() && circle.r.is_finite() && circle.r > 0.0).then_some(*circle);
+    }
+    let mut arcs = Vec::new();
+    for curve in curves {
+        match curve {
+            Curve2::Arc(arc) => arcs.push((
+                arc.c,
+                arc.r,
+                arc.start_point(),
+                arc.end_point(),
+                arc.sweep(),
+            )),
+            Curve2::Polyline(polyline) => {
+                for segment in polyline.segments() {
+                    let PolySegment::Arc(arc) = segment else {
+                        return None;
+                    };
+                    arcs.push((
+                        arc.c,
+                        arc.r,
+                        arc.point_at(0.0),
+                        arc.point_at(1.0),
+                        arc.sweep,
+                    ));
+                }
+            }
+            _ => return None,
+        }
+    }
+    let &(center, radius, _, _, first_sweep) = arcs.first()?;
+    if !center.is_finite() || !radius.is_finite() || radius <= 0.0 {
+        return None;
+    }
+    let roundoff = radius * (64.0 * f64::EPSILON);
+    let mut sweep = 0.0;
+    for (i, &(c, r, start, end, angle)) in arcs.iter().enumerate() {
+        if !c.is_finite()
+            || !r.is_finite()
+            || !angle.is_finite()
+            || c.distance(center) > roundoff
+            || (r - radius).abs() > roundoff
+            || !start.is_finite()
+            || !end.is_finite()
+            || angle == 0.0
+            || angle.signum() != first_sweep.signum()
+            || end.distance(arcs[(i + 1) % arcs.len()].2) > roundoff
+        {
+            return None;
+        }
+        sweep += angle;
+    }
+    ((sweep.abs() - std::f64::consts::TAU).abs() <= 64.0 * f64::EPSILON * arcs.len() as f64)
+        .then_some(Circle2::new(center, radius))
+}
+
+// An inscribed polygon can exclude valid points near an analytic boundary. Refine only when
+// the query is near enough to a curve that the usual display-scale flattening can change its
+// inside/outside classification. This also keeps tiny holes near a large circular edge intact.
+fn containment_tolerance(curves: &[Curve2], p: DVec2, default: f64) -> f64 {
+    curves.iter().fold(default, |tol, curve| {
+        if !curve.bbox().expanded(tol * 4.0).contains(p) {
+            return tol;
+        }
+        let distance = curve.closest(p).1.distance(p);
+        tol.min((distance * 0.25).max(1e-12))
+    })
 }
 
 // ------------------------------------------------------------------------------------------------
@@ -630,7 +707,7 @@ pub fn find_regions(curves: &[Curve2], tol: f64) -> Vec<Region> {
         .iter()
         .map(|&i| {
             let p = loops[i].to_polygon(poly_tol);
-            let b = BBox2::from_points(p.iter().copied());
+            let b = loops[i].bbox();
             (i, (p, b))
         })
         .collect();
@@ -655,7 +732,20 @@ pub fn find_regions(curves: &[Curve2], tol: f64) -> Vec<Region> {
                 continue;
             }
             let (poly, bb) = &polys[&pi];
-            if !bb.contains(sample) || !point_in_polygon(poly, sample) {
+            if !bb.contains(sample) {
+                continue;
+            }
+            let inside = if let Some(circle) = circular_loop(&loops[pi].curves) {
+                sample.distance(circle.c) < circle.r
+            } else {
+                let sample_tol = containment_tolerance(&loops[pi].curves, sample, poly_tol);
+                if sample_tol < poly_tol {
+                    point_in_polygon(&loops[pi].to_polygon(sample_tol), sample)
+                } else {
+                    point_in_polygon(poly, sample)
+                }
+            };
+            if !inside {
                 continue;
             }
             let a = faces[pi].area;
@@ -740,6 +830,73 @@ mod tests {
             );
         }
         assert_eq!(l.curves.len(), l.sources.len());
+    }
+
+    #[test]
+    fn circular_containment_does_not_depend_on_the_flattening_cap() {
+        let circle = Curve2::Circle(Circle2::new(DVec2::ZERO, 10.0));
+        let polygon = circle.flatten(1e-12);
+        let direction = ((polygon[0] + polygon[1]) * 0.5).normalize();
+        let inside = direction * (10.0 - 1e-10);
+        let outside = direction * (10.0 + 1e-10);
+        assert!(
+            !point_in_polygon(&polygon, inside),
+            "the fixture must expose the segment cap"
+        );
+        assert!(point_in_loop(std::slice::from_ref(&circle), inside));
+        assert!(!point_in_loop(std::slice::from_ref(&circle), outside));
+        let regions = find_regions(&[circle], 1e-12);
+        let loop_curves = &regions[0].outer.curves;
+        assert!(
+            point_in_loop(loop_curves, inside),
+            "split circle arcs stay analytic"
+        );
+        let reversed: Vec<_> = loop_curves.iter().rev().map(Curve::reversed).collect();
+        assert!(
+            point_in_loop(&reversed, inside),
+            "clockwise circular hole loops stay analytic"
+        );
+        assert!(!point_in_loop(&reversed, outside));
+    }
+
+    #[test]
+    fn very_small_circular_hole_is_preserved() {
+        let outer = Curve2::Circle(Circle2::new(DVec2::ZERO, 10.0));
+        let polygon = outer.flatten(1e-12);
+        let direction = ((polygon[0] + polygon[1]) * 0.5).normalize();
+        let center = direction * (10.0 - 2.01e-6);
+        let regions = find_regions(&[outer, Curve2::Circle(Circle2::new(center, 2e-6))], 1e-12);
+        assert_eq!(regions.len(), 2);
+        let ring = regions
+            .iter()
+            .max_by(|a, b| a.outer.signed_area().total_cmp(&b.outer.signed_area()))
+            .unwrap();
+        assert_eq!(ring.holes.len(), 1);
+        assert!(!ring.contains(center));
+        let disk = regions.iter().find(|r| r.holes.is_empty()).unwrap();
+        assert!(disk.contains(center));
+    }
+
+    #[test]
+    fn small_hole_near_circular_boundary_is_not_lost_to_flattening() {
+        let outer = Curve2::Circle(Circle2::new(DVec2::ZERO, 10.0));
+        let polygon = outer.flatten(20.0 * 2.0_f64.sqrt() * 1e-6);
+        let direction = ((polygon[0] + polygon[1]) * 0.5).normalize();
+        let center = direction * (10.0 - 2e-5);
+        assert!(point_in_loop(std::slice::from_ref(&outer), center));
+        let inner = Curve2::Circle(Circle2::new(center, 1e-5));
+        let regions = find_regions(&[outer, inner], 1e-9);
+        assert_eq!(regions.len(), 2);
+        let ring = regions
+            .iter()
+            .max_by(|a, b| a.outer.signed_area().total_cmp(&b.outer.signed_area()))
+            .unwrap();
+        assert_eq!(
+            ring.holes.len(),
+            1,
+            "a strictly contained circular boundary must stay a hole"
+        );
+        assert!(!ring.contains(center));
     }
 
     #[test]

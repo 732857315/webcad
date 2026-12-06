@@ -178,7 +178,7 @@ pub enum PlaneRef { Xy, Yz, Zx, Offset{base: Box<PlaneRef>, distance}, Face(Face
   per-entity `before/after: Option<Entity>`, whole-table snapshots when tables change, and whole
   `Part` snapshots when the part changes (parts are small). `undo()`/`redo()` swap them. Tools never
   mutate `Document` directly.
-- **Native file format** `.wcad`: JSON `{ "format": "webcad", "version": 1, "meta":…, "drawing":…,
+- **Native file format** `.wcad`: JSON `{ "format": "webcad", "version": 2, "meta":…, "drawing":…,
   "part":… }`, optionally gzip (`miniz_oxide`, pure Rust) when saved as `.wcadz`. Loading validates and
   migrates by version.
 - **Topological naming**: `FaceRef/EdgeRef` store `TopoName { feature: FeatureId, tag: TopoTag }`
@@ -189,8 +189,9 @@ pub enum PlaneRef { Xy, Yz, Zx, Offset{base: Box<PlaneRef>, distance}, Face(Face
 - `trait Kernel` wraps the exact kernel; implementation `MtKernel` (monstertruck 0.4.1).
 - `enum BodyRep { Exact(ExactSolid), Mesh(MeshSolid) }`. `Body { id, rep, faces: Vec<FaceInfo>,
   edges: Vec<EdgeInfo>, source: FeatureId, mesh_only_reason: Option<String> }`.
-- Boolean policy: exact at tol 0.01, retry 0.05 (and inverse order); pre-pass avoids coplanar cases
-  (extend cutting tools 1e-3·extent past flush faces; merge coplanar join profiles in 2D first); on
+- Boolean policy: exact at tol 0.01, retry 0.05 (and inverse order); merge coplanar join profiles
+  in 2D first, but never lengthen a flush extrusion tool to force a result. ThroughAll combine
+  features use only the selected target's bounds. Disjoint/no-material cuts report a warning. On
   error fall back to boolmesh on tessellations and mark the body mesh-only (no further exact ops, STL/OBJ
   export still works). Never let a kernel panic escape on native (`catch_unwind`); on wasm, validate
   inputs first and prefer monstertruck's `Result` API.
@@ -202,6 +203,13 @@ pub enum PlaneRef { Xy, Yz, Zx, Offset{base: Box<PlaneRef>, distance}, Face(Face
   face_ranges: Vec<Range<u32>>, edges: Vec<Vec<[f32;3]>>, face_names, edge_names }` — per-face meshing
   keeps triangle→face and edge polyline→edge maps for picking.
 - Exports: `to_stl(&[Body]) -> Vec<u8>` (binary), `to_obj`, `to_step` (exact bodies only).
+- Mass measurements retain double-precision tessellation and accumulate around a local origin;
+  render meshes remain f32. Profile validation checks the final closing edge and uses true arc
+  extrema for tolerance sizing. Near-boundary containment refines analytic-curve flattening.
+- The profile dialog prepares and regenerates a candidate before committing. On-demand previews
+  use the same preparation as Create, leave IDs/history unchanged, and expire on parameter,
+  selection or document changes. Extrude exposes plane offsets, blind/symmetric/two-sided
+  distances and Through target for Cut/Intersect; combine operations require an explicit target.
 
 ### 5.6 wcad-io
 - `dxf::import(bytes) -> Result<ImportReport{ drawing, warnings }>` and `dxf::export(&Drawing,
@@ -301,3 +309,26 @@ pub enum PlaneRef { Xy, Yz, Zx, Offset{base: Box<PlaneRef>, distance}, Face(Face
 - Autosave every 60 s and on visibility change (web) to local storage; offer recovery on start.
 - Kernel failures degrade to mesh fallback with a visible warning on the feature, never a crash.
 - File import returns warnings for unsupported entities instead of failing.
+
+## 10. Electronics and shared automation
+
+`wcad-doc::electronics` holds an independent electronics domain in `Document::electronics`:
+components have stable string IDs and separate schematic/PCB placements; named nets reference
+component pins; schematic wires and front/back copper tracks reference those nets. Electronics
+coordinates and widths are always millimetres, with rotations in radians. `Tx::electronics_mut`
+uses a whole-domain snapshot in the existing transaction history. Native version 2 files prevent
+older applications from silently dropping electronics. Version 1 files still load with a default
+missing electronics field. Loading validates electronics; plain/compressed saves and autosave
+preserve the full model.
+
+`Electronics::apply_operations` clones, applies and validates a batch before the application commits
+it. The UI and automation both use this boundary. `wcad-app::electronics` renders its own egui canvas
+in Schematic and Pcb workspaces, using shared IDs for selection and separate placements. CAD docks
+are hidden in these workspaces. Global save and undo still target the same document.
+
+`wcad-app::automation` exposes snapshot/schema/preview/apply JSON requests. Proposals check the
+revision before applying; the review panel also invalidates stale previews. Browser requests are
+queued by `automation_web` and executed on the UI thread, so an external edit uses the same history
+as a mouse edit. The browser bridge is local to the page and does not connect to an AI service.
+`webcad-cli` offers JSON-lines processing without creating a window and writes a separate native
+output only after all requests succeed. See [AUTOMATION.md](AUTOMATION.md) for the contract.

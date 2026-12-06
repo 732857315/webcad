@@ -427,7 +427,11 @@ fn base_planes_reverse_and_symmetric_use_the_correct_normal() {
                 &Parameters {
                     plane: plane_ref.clone(),
                     distance: 2.0,
-                    symmetric,
+                    extent: if symmetric {
+                        ExtentMode::Symmetric
+                    } else {
+                        ExtentMode::Blind
+                    },
                     reversed,
                     ..Default::default()
                 },
@@ -474,7 +478,7 @@ fn extrusion_on_a_truly_tilted_face_uses_the_resolved_plane() {
         &Parameters {
             plane: plane_ref,
             distance: 2.0,
-            symmetric: true,
+            extent: ExtentMode::Symmetric,
             ..Default::default()
         },
     )
@@ -749,7 +753,7 @@ fn join_cut_and_intersection_modify_only_the_explicit_target() {
 }
 
 #[test]
-fn automatic_target_uses_the_last_body() {
+fn multiple_bodies_require_an_explicit_target() {
     let mut ed = editor();
     let other = add_box(&mut ed, DAffine3::from_translation(DVec3::splat(20.0)));
     let target = add_box(&mut ed, DAffine3::IDENTITY);
@@ -757,7 +761,8 @@ fn automatic_target_uses_the_last_body() {
         &mut ed,
         rectangle(DVec2::new(1.0, 1.0), DVec2::new(3.0, 3.0)),
     );
-    apply(
+    let before = ed.doc.part.clone();
+    no_change(
         &mut ed,
         Kind::Extrude,
         &Parameters {
@@ -765,10 +770,10 @@ fn automatic_target_uses_the_last_body() {
             operation: Operation::Cut,
             ..Default::default()
         },
-    )
-    .unwrap();
+    );
     let regen = regenerate(&ed.doc.part, &mut RegenCache::new());
-    volume(regen.body(target).unwrap(), 56.0);
+    assert_eq!(ed.doc.part, before);
+    volume(regen.body(target).unwrap(), 64.0);
     volume(regen.body(other).unwrap(), 64.0);
 }
 
@@ -867,4 +872,170 @@ fn exports_and_native_roundtrips_preserve_allocator_high_water_marks() {
     let second = apply(&mut ed, Kind::Extrude, &Parameters::default()).unwrap();
     assert!(second.0 > first.0);
     assert!(!ed.doc.can_redo());
+}
+
+#[test]
+fn offset_and_two_sided_extrusion_preserve_requested_boundaries() {
+    for reversed in [false, true] {
+        let mut ed = rect_editor();
+        apply(
+            &mut ed,
+            Kind::Extrude,
+            &Parameters {
+                offset: 7.0,
+                distance: 3.0,
+                backward: 2.0,
+                extent: ExtentMode::TwoSided,
+                reversed,
+                ..Default::default()
+            },
+        )
+        .unwrap();
+        let body = bodies(&ed).remove(0);
+        let (lo, hi) = if reversed { (4.0, 9.0) } else { (5.0, 10.0) };
+        assert!((body.bbox().min.z - lo).abs() < 1e-7);
+        assert!((body.bbox().max.z - hi).abs() < 1e-7);
+        volume(&body, 60.0);
+        let json = wcad_doc::file::to_json(&ed.doc, false).unwrap();
+        let restored = wcad_doc::file::load(json.as_bytes()).unwrap();
+        assert_eq!(restored.part, ed.doc.part);
+    }
+}
+
+#[test]
+fn through_target_cuts_from_an_offset_plane_without_touching_other_bodies() {
+    let mut ed = editor();
+    let target = add_box(&mut ed, DAffine3::IDENTITY);
+    let other = add_box(
+        &mut ed,
+        DAffine3::from_translation(DVec3::new(20.0, 0.0, 100.0)),
+    );
+    select(&mut ed, rectangle(DVec2::ONE, DVec2::splat(3.0)));
+    apply(
+        &mut ed,
+        Kind::Extrude,
+        &Parameters {
+            operation: Operation::Cut,
+            target: Some(target),
+            offset: 4.0,
+            extent: ExtentMode::ThroughAll,
+            ..Default::default()
+        },
+    )
+    .unwrap();
+    let result = regenerate(&ed.doc.part, &mut RegenCache::new());
+    volume(result.body(target).unwrap(), 48.0);
+    volume(result.body(other).unwrap(), 64.0);
+    let bb = result.body(target).unwrap().bbox();
+    assert!((bb.min.z).abs() < 1e-7 && (bb.max.z - 4.0).abs() < 1e-7);
+}
+
+#[test]
+fn preview_is_non_mutating_and_create_matches_its_geometry() {
+    let mut ed = rect_editor();
+    let parameters = Parameters {
+        offset: 4.0,
+        distance: 2.0,
+        ..Default::default()
+    };
+    let saved = wcad_doc::file::to_json(&ed.doc, false).unwrap();
+    let ids = ed.doc.ids().clone();
+    let revision = ed.doc.revision();
+    let prepared = prepare(&ed, Kind::Extrude, &parameters).unwrap();
+    assert_eq!(wcad_doc::file::to_json(&ed.doc, false).unwrap(), saved);
+    assert_eq!(ed.doc.ids(), &ids);
+    assert_eq!(ed.doc.revision(), revision);
+    assert!(!ed.doc.can_undo());
+    apply(&mut ed, Kind::Extrude, &parameters).unwrap();
+    assert_eq!(ed.doc.part, prepared.part);
+    let body = bodies(&ed).remove(0);
+    assert_eq!(body.bbox(), prepared.body.bbox());
+    assert!((body.approx_volume() - prepared.body.approx_volume()).abs() < 1e-8);
+    ed.undo();
+    assert!(ed.doc.part.features.is_empty());
+}
+
+#[test]
+fn new_extent_validation_leaves_no_partial_features_or_history() {
+    let mut ed = rect_editor();
+    for p in [
+        Parameters {
+            backward: -1.0,
+            extent: ExtentMode::TwoSided,
+            ..Default::default()
+        },
+        Parameters {
+            backward: f64::NAN,
+            extent: ExtentMode::TwoSided,
+            ..Default::default()
+        },
+        Parameters {
+            distance: 0.0,
+            backward: 0.0,
+            extent: ExtentMode::TwoSided,
+            ..Default::default()
+        },
+        Parameters {
+            offset: f64::INFINITY,
+            ..Default::default()
+        },
+        Parameters {
+            distance: 1e10,
+            ..Default::default()
+        },
+        Parameters {
+            extent: ExtentMode::ThroughAll,
+            ..Default::default()
+        },
+    ] {
+        no_change(&mut ed, Kind::Extrude, &p);
+    }
+    // A zero side is useful when the other side has a positive length.
+    apply(
+        &mut ed,
+        Kind::Extrude,
+        &Parameters {
+            distance: 0.0,
+            backward: 2.0,
+            extent: ExtentMode::TwoSided,
+            ..Default::default()
+        },
+    )
+    .unwrap();
+    let body = bodies(&ed).remove(0);
+    assert!((body.bbox().min.z + 2.0).abs() < 1e-7);
+    assert!(body.bbox().max.z.abs() < 1e-7);
+}
+
+#[test]
+fn shallow_large_radius_arc_uses_its_actual_selected_bounds() {
+    let mut ed = editor();
+    let arc = Arc2::new(
+        DVec2::new(0.0, -1e8),
+        1e8,
+        FRAC_PI_2 - 5e-8,
+        FRAC_PI_2 + 5e-8,
+    );
+    let left = arc.end_point();
+    let right = arc.start_point();
+    select(
+        &mut ed,
+        [
+            EntityKind::Arc(arc),
+            EntityKind::Line(Line2::new(left, DVec2::new(left.x, -2.0))),
+            EntityKind::Line(Line2::new(
+                DVec2::new(left.x, -2.0),
+                DVec2::new(right.x, -2.0),
+            )),
+            EntityKind::Line(Line2::new(DVec2::new(right.x, -2.0), right)),
+        ],
+    );
+    let (sketch, regions, tol) =
+        sketch_from_selection(&ed.doc, &ed.selection.to_vec(), Lang::En).unwrap();
+    assert_eq!(sketch.curves().len(), 4);
+    assert_eq!(regions.len(), 1);
+    assert!(
+        tol < 2e-6,
+        "tolerance must follow the 10×2 contour, got {tol}"
+    );
 }

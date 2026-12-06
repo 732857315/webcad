@@ -4,7 +4,7 @@ use std::f64::consts::TAU;
 
 use wcad_doc::{
     AxisRef, BodyOp, BodyRef, Document, EntityId, EntityKind, Extent, Feature, FeatureId,
-    FeatureKind, Part, PlaneRef, ProfileRef,
+    FeatureKind, IdAllocator, Part, PlaneRef, ProfileRef,
 };
 use wcad_geom2d::{Curve, Curve2, Line2, Region, bulge_to_arc, find_regions, intersect_tol};
 use wcad_math::{BBox2, DVec2, DVec3, Plane};
@@ -77,11 +77,32 @@ impl Operation {
     }
 }
 
-#[derive(Clone, Debug)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum ExtentMode {
+    Blind,
+    Symmetric,
+    TwoSided,
+    ThroughAll,
+}
+
+impl ExtentMode {
+    fn label(self, lang: Lang) -> &'static str {
+        match self {
+            Self::Blind => lang.pick("单向定长", "Blind"),
+            Self::Symmetric => lang.pick("对称", "Symmetric"),
+            Self::TwoSided => lang.pick("双向定长", "Two sided"),
+            Self::ThroughAll => lang.pick("贯穿目标", "Through target"),
+        }
+    }
+}
+
+#[derive(Clone, Debug, PartialEq)]
 struct Parameters {
     plane: PlaneRef,
+    offset: f64,
     distance: f64,
-    symmetric: bool,
+    backward: f64,
+    extent: ExtentMode,
     reversed: bool,
     axis: AxisRef,
     angle: f64,
@@ -93,8 +114,10 @@ impl Default for Parameters {
     fn default() -> Self {
         Self {
             plane: PlaneRef::Xy,
+            offset: 0.0,
             distance: 10.0,
-            symmetric: false,
+            backward: 5.0,
+            extent: ExtentMode::Blind,
             reversed: false,
             axis: AxisRef::Z,
             angle: 360.0,
@@ -112,6 +135,30 @@ struct Dialog {
     target_part: Option<Part>,
     targets: Vec<(BodyRef, String)>,
     error: Option<String>,
+    preview: Option<Preview>,
+    selection: Vec<EntityId>,
+    revision: u64,
+}
+
+#[derive(Clone)]
+struct Preview {
+    revision: u64,
+    parameters: Parameters,
+    selection: Vec<EntityId>,
+    mesh: wcad_solid::TriMesh,
+    bbox: wcad_math::BBox3,
+    volume: f64,
+    warnings: Vec<String>,
+    yaw: f64,
+    pitch: f64,
+}
+
+struct Prepared {
+    part: Part,
+    ids: IdAllocator,
+    feature_id: FeatureId,
+    body: wcad_solid::Body,
+    warnings: Vec<String>,
 }
 
 pub(super) fn register(r: &mut CommandRegistry) {
@@ -180,6 +227,9 @@ fn dialog_ui(ctx: &egui::Context, ed: &mut Editor) {
                 target_part: None,
                 targets: Vec::new(),
                 error: None,
+                preview: None,
+                selection: ed.selection.to_vec(),
+                revision: ed.doc.revision(),
             });
         }
     }
@@ -187,7 +237,25 @@ fn dialog_ui(ctx: &egui::Context, ed: &mut Editor) {
     let lang = ed.lang;
     let mut visible = true;
     let mut create = false;
+    let mut preview_requested = false;
     let mut cancel = false;
+    let old_parameters = state.parameters.clone();
+    let current_selection = ed.selection.to_vec();
+    if state.revision != ed.doc.revision() {
+        state.revision = ed.doc.revision();
+        state.error = None;
+    }
+    if state.selection != current_selection {
+        state.selection = current_selection;
+        state.error = None;
+    }
+    if state.preview.as_ref().is_some_and(|preview| {
+        preview.revision != ed.doc.revision()
+            || preview.selection != state.selection
+            || preview.parameters != state.parameters
+    }) {
+        state.preview = None;
+    }
     // Cache just the target picker, never the selected drawing geometry or the commit candidate.
     if state.target_part.as_ref() != Some(&ed.doc.part) {
         let regen = regenerate(&ed.doc.part, &mut RegenCache::new());
@@ -210,6 +278,9 @@ fn dialog_ui(ctx: &egui::Context, ed: &mut Editor) {
                 )
             })
             .collect();
+        if state.parameters.target.is_none() && state.targets.len() == 1 {
+            state.parameters.target = Some(state.targets[0].0);
+        }
         state.target_part = Some(ed.doc.part.clone());
     }
     egui::Window::new(state.kind.label(lang))
@@ -247,18 +318,41 @@ fn dialog_ui(ctx: &egui::Context, ed: &mut Editor) {
                 "Drawing (x,y) becomes plane-local coordinates. Normals: XY +Z, XZ -Y, YZ +X.",
             ));
             if state.kind == Kind::Extrude {
-                ui.horizontal(|ui| {
-                    ui.label(lang.pick("距离（总长度）", "Distance (total length)"));
-                    ui.add(egui::DragValue::new(&mut p.distance).speed(0.1));
+                ui.horizontal_wrapped(|ui| {
+                    ui.label(lang.pick("起始平面偏移", "Start plane offset"));
+                    ui.add(egui::DragValue::new(&mut p.offset).speed(0.1));
                     ui.label(ed.doc.meta.units.suffix());
                 });
-                ui.horizontal(|ui| {
-                    ui.selectable_value(&mut p.symmetric, false, lang.pick("单向定长", "Blind"));
-                    ui.selectable_value(&mut p.symmetric, true, lang.pick("对称", "Symmetric"));
-                    ui.add_enabled_ui(!p.symmetric, |ui| {
-                        ui.checkbox(&mut p.reversed, lang.pick("反向", "Reverse"));
-                    });
+                ui.small(lang.pick("沿草图正法线偏移；负值移向另一侧。", "Offset along the positive sketch normal; negative values move to the other side."));
+                ui.horizontal_wrapped(|ui| {
+                    ui.label(lang.pick("范围", "Extent"));
+                    egui::ComboBox::from_id_salt("profile_extent")
+                        .selected_text(p.extent.label(lang))
+                        .show_ui(ui, |ui| {
+                            for mode in [ExtentMode::Blind, ExtentMode::Symmetric, ExtentMode::TwoSided, ExtentMode::ThroughAll] {
+                                ui.selectable_value(&mut p.extent, mode, mode.label(lang));
+                            }
+                        });
                 });
+                if p.extent != ExtentMode::ThroughAll {
+                    ui.horizontal_wrapped(|ui| {
+                        ui.label(if p.extent == ExtentMode::Symmetric { lang.pick("总长度", "Total length") } else { lang.pick("正向距离", "Forward distance") });
+                        ui.add(egui::DragValue::new(&mut p.distance).speed(0.1));
+                        ui.label(ed.doc.meta.units.suffix());
+                    });
+                    if p.extent == ExtentMode::TwoSided {
+                        ui.horizontal_wrapped(|ui| {
+                            ui.label(lang.pick("反向距离", "Backward distance"));
+                            ui.add(egui::DragValue::new(&mut p.backward).speed(0.1));
+                            ui.label(ed.doc.meta.units.suffix());
+                        });
+                    }
+                    if p.extent != ExtentMode::Symmetric {
+                        ui.checkbox(&mut p.reversed, lang.pick("翻转正向", "Reverse direction"));
+                    }
+                } else {
+                    ui.small(lang.pick("沿法线双向贯穿所选目标，仅用于切除或相交。", "Spans the selected target in both normal directions; available for Cut or Intersect."));
+                }
             } else {
                 ui.horizontal(|ui| {
                     ui.label(lang.pick("世界旋转轴", "World axis"));
@@ -286,7 +380,7 @@ fn dialog_ui(ctx: &egui::Context, ed: &mut Editor) {
                     });
             });
             if p.operation != Operation::NewBody {
-                let auto = lang.pick("自动（最近创建或修改的实体）", "Automatic (last created or modified body)");
+                let auto = lang.pick("请选择目标实体", "Select target body");
                 let selected = match p.target {
                     None => auto.to_owned(),
                     Some(id) => state.targets.iter().find(|(r, _)| *r == id).map(|(_, s)| s.clone())
@@ -303,20 +397,59 @@ fn dialog_ui(ctx: &egui::Context, ed: &mut Editor) {
                     });
                 if state.targets.is_empty() {
                     ui.colored_label(ui.visuals().error_fg_color, lang.pick("此操作需要已有实体。", "This operation requires an existing body."));
+                } else if p.target.is_none() || !state.targets.iter().any(|(id, _)| Some(*id) == p.target) {
+                    ui.colored_label(ui.visuals().error_fg_color, lang.pick("请明确选择要修改的实体。", "Choose the body to modify."));
                 }
+            }
+            if *p != old_parameters {
+                state.error = None;
+                state.preview = None;
             }
             if let Some(error) = &state.error {
                 ui.colored_label(ui.visuals().error_fg_color, error);
             }
             ui.separator();
+            let ready = !ed.selection.is_empty()
+                && (p.operation == Operation::NewBody || state.targets.iter().any(|(id, _)| Some(*id) == p.target))
+                && (p.extent != ExtentMode::ThroughAll || state.kind != Kind::Extrude || matches!(p.operation, Operation::Cut | Operation::Intersect));
             ui.horizontal(|ui| {
-                create = ui.add_enabled(!ed.selection.is_empty(), egui::Button::new(lang.pick("创建", "Create"))).clicked();
+                preview_requested = ui.add_enabled(ready, egui::Button::new(lang.pick("预览结果", "Preview result"))).clicked();
+                create = ui.add_enabled(ready, egui::Button::new(lang.pick("创建", "Create"))).clicked();
                 cancel = ui.button(lang.pick("取消", "Cancel")).clicked();
             });
+            if state.kind == Kind::Extrude && p.extent == ExtentMode::ThroughAll && !matches!(p.operation, Operation::Cut | Operation::Intersect) {
+                ui.colored_label(ui.visuals().error_fg_color, lang.pick("贯穿目标需要选择切除或相交操作。", "Through target requires Cut or Intersect."));
+            }
         });
     cancel |= super::cancel_requested(ctx);
     if cancel {
         super::cancelled(ed);
+    }
+    if visible && !cancel && preview_requested {
+        match prepare(ed, state.kind, &state.parameters).and_then(|prepared| {
+            let mesh =
+                wcad_solid::tessellate(&prepared.body, 0.0).map_err(|error| error.to_string())?;
+            Ok(Preview {
+                revision: ed.doc.revision(),
+                parameters: state.parameters.clone(),
+                selection: ed.selection.to_vec(),
+                mesh,
+                bbox: prepared.body.bbox(),
+                volume: prepared.body.approx_volume(),
+                warnings: prepared.warnings,
+                yaw: -std::f64::consts::FRAC_PI_4,
+                pitch: -std::f64::consts::FRAC_PI_3,
+            })
+        }) {
+            Ok(preview) => {
+                state.preview = Some(preview);
+                state.error = None;
+            }
+            Err(error) => {
+                state.preview = None;
+                state.error = Some(error);
+            }
+        }
     }
     if visible && !cancel && create {
         match apply(ed, state.kind, &state.parameters) {
@@ -328,6 +461,35 @@ fn dialog_ui(ctx: &egui::Context, ed: &mut Editor) {
         }
     }
     if visible && !cancel {
+        if let Some(preview) = &mut state.preview {
+            let available = ctx.content_rect();
+            let mut preview_visible = true;
+            egui::Window::new(lang.pick("结果预览（尚未创建）", "Result preview (not created)"))
+                .id(egui::Id::new("model_profile_preview"))
+                .open(&mut preview_visible)
+                .collapsible(false)
+                .default_pos(
+                    available.min
+                        + egui::vec2(
+                            if available.width() >= 840.0 {
+                                460.0
+                            } else {
+                                16.0
+                            },
+                            48.0,
+                        ),
+                )
+                .default_width(350.0)
+                .max_width((available.width() - 32.0).max(1.0))
+                .max_height((available.height() - 64.0).max(1.0))
+                .vscroll(true)
+                .show(ctx, |ui| {
+                    preview_ui(ui, preview, lang, ed.doc.meta.units.suffix())
+                });
+            if !preview_visible {
+                state.preview = None;
+            }
+        }
         ctx.data_mut(|d| d.insert_temp(state_id, state));
     }
 }
@@ -338,6 +500,101 @@ fn geometry_error(lang: Lang) -> String {
         "The profile contains non-finite, zero-length or degenerate curves.",
     )
     .to_owned()
+}
+
+/// A preview uses the same regenerated body as Create, without touching document state or IDs.
+/// Depth-sorted triangles keep this small inspection viewport usable without a native GPU context.
+fn preview_ui(ui: &mut egui::Ui, preview: &mut Preview, lang: Lang, units: &str) {
+    let size = preview.bbox.size();
+    ui.label(format!(
+        "{}: {:.4} × {:.4} × {:.4} {units}",
+        lang.pick("包围尺寸", "Bounds size"),
+        size.x,
+        size.y,
+        size.z
+    ));
+    ui.label(format!(
+        "{}: {:.6} {units}³",
+        lang.pick("近似体积", "Approx. volume"),
+        preview.volume
+    ));
+    for (axis, lo, hi) in [
+        ("X", preview.bbox.min.x, preview.bbox.max.x),
+        ("Y", preview.bbox.min.y, preview.bbox.max.y),
+        ("Z", preview.bbox.min.z, preview.bbox.max.z),
+    ] {
+        ui.small(format!("{axis}: {lo:.4} … {hi:.4} {units}"));
+    }
+    let (rect, response) =
+        ui.allocate_exact_size(egui::vec2(ui.available_width(), 180.0), egui::Sense::drag());
+    if response.dragged() {
+        let delta = ui.input(|input| input.pointer.delta());
+        preview.yaw += f64::from(delta.x) * 0.01;
+        preview.pitch = (preview.pitch + f64::from(delta.y) * 0.01).clamp(-3.0, 3.0);
+    }
+    let painter = ui.painter_at(rect);
+    painter.rect_filled(rect, 4.0, ui.visuals().extreme_bg_color);
+    let rotation = wcad_math::DQuat::from_rotation_x(preview.pitch)
+        * wcad_math::DQuat::from_rotation_z(preview.yaw);
+    let center = preview.bbox.center();
+    let scale = f64::from(rect.width().min(rect.height()) * 0.85) / size.length().max(1e-12);
+    let positions: Vec<DVec3> = preview
+        .mesh
+        .positions
+        .iter()
+        .map(|p| {
+            rotation * (DVec3::new(f64::from(p[0]), f64::from(p[1]), f64::from(p[2])) - center)
+        })
+        .collect();
+    let mut triangles: Vec<_> = preview
+        .mesh
+        .indices
+        .chunks_exact(3)
+        .map(|tri| {
+            let [a, b, c] = [
+                positions[tri[0] as usize],
+                positions[tri[1] as usize],
+                positions[tri[2] as usize],
+            ];
+            (a.z + b.z + c.z, [a, b, c])
+        })
+        .collect();
+    triangles.sort_by(|a, b| a.0.total_cmp(&b.0));
+    let mut mesh = egui::Mesh::default();
+    let light = DVec3::new(-0.3, -0.4, 1.0).normalize();
+    for (_, [a, b, c]) in triangles {
+        let normal = (b - a).cross(c - a).normalize_or_zero();
+        // The camera looks down -Z. Back-facing triangles must not paint over front
+        // surfaces when this lightweight preview uses painter ordering instead of a Z buffer.
+        if normal.z <= 0.0 {
+            continue;
+        }
+        let shade = 0.35 + 0.65 * normal.dot(light).abs();
+        let color = egui::Color32::from_rgb(
+            (100.0 * shade) as u8,
+            (180.0 * shade) as u8,
+            (225.0 * shade) as u8,
+        );
+        let start = mesh.vertices.len() as u32;
+        for p in [a, b, c] {
+            mesh.colored_vertex(
+                egui::pos2(
+                    rect.center().x + (p.x * scale) as f32,
+                    rect.center().y - (p.y * scale) as f32,
+                ),
+                color,
+            );
+        }
+        mesh.add_triangle(start, start + 1, start + 2);
+    }
+    painter.add(egui::Shape::mesh(mesh));
+    ui.small(lang.pick(
+        "拖动预览旋转查看；修改参数或选择后需重新预览。",
+        "Drag to orbit. Preview again after changing parameters or selection.",
+    ));
+    for warning in &preview.warnings {
+        ui.colored_label(ui.visuals().warn_fg_color, warning);
+    }
 }
 
 fn boundary_error(lang: Lang) -> String {
@@ -434,10 +691,7 @@ fn sketch_from_selection(
             return Err(geometry_error(lang));
         }
         // Match the tolerance used by wcad-solid's sketch profile regeneration.
-        bounds = bounds.union(&match c {
-            Curve2::Arc(a) => BBox2::new(a.c - DVec2::splat(a.r), a.c + DVec2::splat(a.r)),
-            _ => c.bbox(),
-        });
+        bounds = bounds.union(&c.bbox());
     }
     let size = bounds.size().length();
     if !size.is_finite() || size <= 0.0 {
@@ -612,7 +866,7 @@ fn check_regen(regen: &RegenResult, lang: Lang) -> Result<(), String> {
     Ok(())
 }
 
-fn apply(ed: &mut Editor, kind: Kind, p: &Parameters) -> Result<FeatureId, String> {
+fn prepare(ed: &Editor, kind: Kind, p: &Parameters) -> Result<Prepared, String> {
     let lang = ed.lang;
     if ed.doc.part.rollback.is_some() {
         return Err(lang
@@ -622,12 +876,37 @@ fn apply(ed: &mut Editor, kind: Kind, p: &Parameters) -> Result<FeatureId, Strin
             )
             .to_owned());
     }
+    if !p.offset.is_finite() || p.offset.abs() > super::MAX_COORD {
+        return Err(super::bounds_message(lang));
+    }
     match kind {
-        Kind::Extrude if !p.distance.is_finite() || p.distance <= 1e-9 => {
+        Kind::Extrude
+            if p.extent == ExtentMode::ThroughAll
+                && !matches!(p.operation, Operation::Cut | Operation::Intersect) =>
+        {
             return Err(lang
                 .pick(
-                    "拉伸距离必须为正的有限数值。",
-                    "Extrude distance must be finite and positive.",
+                    "贯穿目标需要选择切除或相交操作。",
+                    "Through target requires Cut or Intersect.",
+                )
+                .into());
+        }
+        Kind::Extrude
+            if p.extent != ExtentMode::ThroughAll
+                && (!p.distance.is_finite()
+                    || (p.extent != ExtentMode::TwoSided && p.distance < super::MIN_SIZE)
+                    || (p.extent == ExtentMode::TwoSided
+                        && (p.distance < 0.0
+                            || !p.backward.is_finite()
+                            || p.backward < 0.0
+                            || p.distance + p.backward < super::MIN_SIZE))
+                    || p.distance > super::MAX_COORD
+                    || (p.extent == ExtentMode::TwoSided && p.backward > super::MAX_COORD)) =>
+        {
+            return Err(lang
+                .pick(
+                    "拉伸距离必须为有限非负数，单向/对称长度或双向总长至少为 0.00001，单侧距离不超过 1000000。",
+                    "Extrude distances must be finite and nonnegative, with total length at least 0.00001 and each side no greater than 1000000.",
                 )
                 .to_owned());
         }
@@ -659,7 +938,14 @@ fn apply(ed: &mut Editor, kind: Kind, p: &Parameters) -> Result<FeatureId, Strin
         ),
         suppressed: false,
         kind: FeatureKind::Sketch {
-            plane: p.plane.clone(),
+            plane: if p.offset == 0.0 {
+                p.plane.clone()
+            } else {
+                PlaneRef::Offset {
+                    base: Box::new(p.plane.clone()),
+                    distance: p.offset,
+                }
+            },
             sketch,
         },
     });
@@ -667,8 +953,7 @@ fn apply(ed: &mut Editor, kind: Kind, p: &Parameters) -> Result<FeatureId, Strin
     let before = regenerate(&part, &mut cache);
     check_regen(&before, lang)?;
     if p.operation != Operation::NewBody
-        && (before.bodies.is_empty()
-            || p.target.is_some_and(|target| before.body(target).is_none()))
+        && p.target.is_none_or(|target| before.body(target).is_none())
     {
         return Err(lang
             .pick(
@@ -685,16 +970,20 @@ fn apply(ed: &mut Editor, kind: Kind, p: &Parameters) -> Result<FeatureId, Strin
     let feature = match kind {
         Kind::Extrude => FeatureKind::Extrude {
             profile,
-            extent: if p.symmetric {
-                Extent::Symmetric {
+            extent: match p.extent {
+                ExtentMode::Symmetric => Extent::Symmetric {
                     distance: p.distance,
-                }
-            } else {
-                Extent::Blind {
+                },
+                ExtentMode::Blind => Extent::Blind {
                     distance: p.distance,
-                }
+                },
+                ExtentMode::TwoSided => Extent::TwoSided {
+                    forward: p.distance,
+                    backward: p.backward,
+                },
+                ExtentMode::ThroughAll => Extent::ThroughAll,
             },
-            reversed: p.reversed && !p.symmetric,
+            reversed: p.reversed && matches!(p.extent, ExtentMode::Blind | ExtentMode::TwoSided),
             op,
         },
         Kind::Revolve => {
@@ -788,6 +1077,13 @@ fn apply(ed: &mut Editor, kind: Kind, p: &Parameters) -> Result<FeatureId, Strin
             lang.pick("内核未生成实体。", "The kernel did not produce a body.")
                 .to_owned()
         })?;
+    if !body.bbox().min.is_finite()
+        || !body.bbox().max.is_finite()
+        || body.bbox().min.abs().max_element() > super::MAX_COORD
+        || body.bbox().max.abs().max_element() > super::MAX_COORD
+    {
+        return Err(super::bounds_message(lang));
+    }
     if body.bbox().is_empty()
         || !body.bbox().size().is_finite()
         || !body.approx_volume().is_finite()
@@ -808,6 +1104,24 @@ fn apply(ed: &mut Editor, kind: Kind, p: &Parameters) -> Result<FeatureId, Strin
             _ => None,
         })
         .collect();
+    Ok(Prepared {
+        part,
+        ids,
+        feature_id,
+        body: body.clone(),
+        warnings,
+    })
+}
+
+fn apply(ed: &mut Editor, kind: Kind, p: &Parameters) -> Result<FeatureId, String> {
+    let Prepared {
+        part,
+        ids,
+        feature_id,
+        warnings,
+        ..
+    } = prepare(ed, kind, p)?;
+    let lang = ed.lang;
     // No fallible work belongs inside the transaction. Allocator counters are intentionally not
     // undoable, so an undone sketch/feature ID cannot be reused, including after save/reload.
     ed.doc.transact(kind.name(), |tx| {

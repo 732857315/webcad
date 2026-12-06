@@ -206,11 +206,19 @@ impl Analysis {
     }
 
     pub fn volume(&self) -> f64 {
+        // Closed-solid volume is translation invariant. Accumulating near its centre
+        // avoids cancellation when a small extrusion is far from the drawing origin.
+        let reference = self.bbox().center();
+        let reference = if reference.is_finite() {
+            reference
+        } else {
+            DVec3::ZERO
+        };
         let mut v = 0.0;
         for f in &self.faces {
             for t in &f.tris {
                 let (a, b, c) = f.tri(t);
-                v += a.dot(b.cross(c)) / 6.0;
+                v += (a - reference).dot((b - reference).cross(c - reference)) / 6.0;
             }
         }
         v

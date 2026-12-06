@@ -1,16 +1,18 @@
-//! Native file format: JSON `{ "format": "webcad", "version": 1, ... }`, optionally zlib-compressed
+//! Native file format: JSON `{ "format": "webcad", "version": 2, ... }`, optionally zlib-compressed
 //! (`.wcadz`). [`load`] detects compression automatically.
 
 use serde::{Deserialize, Serialize};
 
 use crate::document::{DocMeta, Document};
 use crate::drawing::Drawing;
+use crate::electronics::Electronics;
 use crate::ids::IdAllocator;
 use crate::part::Part;
 use crate::{Error, Result};
 
 pub const FORMAT: &str = "webcad";
-pub const VERSION: u32 = 1;
+// Version 2 prevents older writers from silently discarding the electronics domain.
+pub const VERSION: u32 = 2;
 pub const EXTENSION: &str = "wcad";
 pub const EXTENSION_COMPRESSED: &str = "wcadz";
 
@@ -22,6 +24,7 @@ struct FileOut<'a> {
     ids: &'a IdAllocator,
     drawing: &'a Drawing,
     part: &'a Part,
+    electronics: &'a Electronics,
 }
 
 #[derive(Deserialize)]
@@ -37,9 +40,14 @@ struct FileIn {
     drawing: Drawing,
     #[serde(default)]
     part: Part,
+    #[serde(default)]
+    electronics: Electronics,
 }
 
 pub fn to_json(doc: &Document, pretty: bool) -> Result<String> {
+    doc.electronics
+        .validate()
+        .map_err(Error::InvalidElectronics)?;
     let out = FileOut {
         format: FORMAT,
         version: VERSION,
@@ -47,6 +55,7 @@ pub fn to_json(doc: &Document, pretty: bool) -> Result<String> {
         ids: &doc.ids,
         drawing: &doc.drawing,
         part: &doc.part,
+        electronics: &doc.electronics,
     };
     Ok(if pretty {
         serde_json::to_string_pretty(&out)?
@@ -83,7 +92,11 @@ pub fn load(bytes: &[u8]) -> Result<Document> {
         return Err(Error::UnsupportedVersion(header.version));
     }
     let f: FileIn = serde_json::from_slice(&json)?;
+    f.electronics
+        .validate()
+        .map_err(Error::InvalidElectronics)?;
     let mut doc = Document::from_parts(f.meta, f.drawing, f.part, f.ids);
+    doc.electronics = f.electronics;
     doc.mark_saved();
     Ok(doc)
 }
@@ -96,6 +109,33 @@ mod tests {
     use wcad_geom2d::{Arc2, Line2};
     use wcad_math::DVec2;
     use wcad_sketch::{ConstraintKind, DimValue, SkConstraintId, SkEntityId, Sketch};
+
+    #[test]
+    fn electronics_round_trip_legacy_default_and_invalid_load() {
+        let mut doc = Document::new();
+        doc.transact("Circuit", |tx| *tx.electronics_mut() = Electronics::demo());
+        for compressed in [false, true] {
+            let back = load(&save(&doc, compressed).unwrap()).unwrap();
+            assert_eq!(back.electronics, doc.electronics);
+            assert!(!back.can_undo());
+            assert!(!back.is_dirty());
+        }
+        let mut json: serde_json::Value =
+            serde_json::from_str(&to_json(&doc, false).unwrap()).unwrap();
+        json.as_object_mut().unwrap().remove("electronics");
+        json["version"] = serde_json::json!(1);
+        let legacy = load(&serde_json::to_vec(&json).unwrap()).unwrap();
+        assert_eq!(legacy.electronics, Electronics::default());
+        json["electronics"] = serde_json::to_value(&doc.electronics).unwrap();
+        json["electronics"]["nets"]["vcc"]["pins"][0]["component"] = "missing".into();
+        let bytes = serde_json::to_vec(&json).unwrap();
+        for bytes in [
+            bytes.clone(),
+            miniz_oxide::deflate::compress_to_vec_zlib(&bytes, 6),
+        ] {
+            assert!(matches!(load(&bytes), Err(Error::InvalidElectronics(_))));
+        }
+    }
 
     #[test]
     fn round_trip_plain_and_compressed() {

@@ -10,6 +10,7 @@ use indexmap::IndexMap;
 use serde::{Deserialize, Serialize};
 
 use crate::drawing::{Block, Drawing, Tables};
+use crate::electronics::Electronics;
 use crate::entity::{Entity, EntityKind};
 use crate::history::{EntityChange, History, Transaction};
 use crate::ids::*;
@@ -67,12 +68,18 @@ pub struct ChangeSet {
     pub tables: bool,
     pub blocks: bool,
     pub part: bool,
+    pub electronics: bool,
     pub all: bool,
 }
 
 impl ChangeSet {
     pub fn is_empty(&self) -> bool {
-        !self.all && !self.tables && !self.blocks && !self.part && self.entities.is_empty()
+        !self.all
+            && !self.tables
+            && !self.blocks
+            && !self.part
+            && !self.electronics
+            && self.entities.is_empty()
     }
 
     fn absorb(&mut self, t: &Transaction) {
@@ -80,6 +87,7 @@ impl ChangeSet {
         self.tables |= t.tables.is_some();
         self.blocks |= t.blocks.is_some();
         self.part |= t.part.is_some();
+        self.electronics |= t.electronics.is_some();
     }
 }
 
@@ -88,6 +96,7 @@ pub struct Document {
     pub meta: DocMeta,
     pub drawing: Drawing,
     pub part: Part,
+    pub electronics: Electronics,
     pub(crate) ids: IdAllocator,
     history: History,
     changes: ChangeSet,
@@ -125,6 +134,7 @@ impl Document {
             meta,
             drawing,
             part,
+            electronics: Electronics::default(),
             ids,
             history: History::default(),
             changes: ChangeSet {
@@ -145,11 +155,13 @@ impl Document {
         let mut tx = Tx {
             drawing: &mut self.drawing,
             part: &mut self.part,
+            electronics: &mut self.electronics,
             ids: &mut self.ids,
             touched: BTreeMap::new(),
             tables_before: None,
             blocks_before: None,
             part_before: None,
+            electronics_before: None,
         };
         let out = f(&mut tx);
         let t = tx.finish(label.into());
@@ -216,6 +228,9 @@ impl Document {
         if let Some((b, a)) = &t.part {
             self.part = if forward { a.clone() } else { b.clone() };
         }
+        if let Some((b, a)) = &t.electronics {
+            self.electronics = if forward { a.clone() } else { b.clone() };
+        }
         self.changes.absorb(t);
         self.revision += 1;
     }
@@ -248,11 +263,13 @@ impl Document {
 pub struct Tx<'a> {
     drawing: &'a mut Drawing,
     part: &'a mut Part,
+    electronics: &'a mut Electronics,
     ids: &'a mut IdAllocator,
     touched: BTreeMap<EntityId, Option<Entity>>,
     tables_before: Option<Tables>,
     blocks_before: Option<IndexMap<BlockId, Block>>,
     part_before: Option<Part>,
+    electronics_before: Option<Electronics>,
 }
 
 impl<'a> Tx<'a> {
@@ -262,6 +279,10 @@ impl<'a> Tx<'a> {
 
     pub fn part(&self) -> &Part {
         self.part
+    }
+
+    pub fn electronics(&self) -> &Electronics {
+        self.electronics
     }
 
     pub fn ids(&mut self) -> &mut IdAllocator {
@@ -348,6 +369,13 @@ impl<'a> Tx<'a> {
         self.part
     }
 
+    pub fn electronics_mut(&mut self) -> &mut Electronics {
+        if self.electronics_before.is_none() {
+            self.electronics_before = Some(self.electronics.clone());
+        }
+        self.electronics
+    }
+
     fn finish(self, label: String) -> Transaction {
         let mut entities = Vec::with_capacity(self.touched.len());
         for (id, before) in self.touched {
@@ -368,12 +396,17 @@ impl<'a> Tx<'a> {
             .part_before
             .filter(|b| b != &*self.part)
             .map(|b| (b, self.part.clone()));
+        let electronics = self
+            .electronics_before
+            .filter(|b| b != &*self.electronics)
+            .map(|b| (b, self.electronics.clone()));
         Transaction {
             label,
             entities,
             tables,
             blocks,
             part,
+            electronics,
         }
     }
 }
@@ -383,6 +416,33 @@ mod tests {
     use super::*;
     use wcad_geom2d::Line2;
     use wcad_math::DVec2;
+
+    #[test]
+    fn electronics_is_one_undoable_change_with_noop_detection() {
+        let mut doc = Document::new();
+        doc.take_changes();
+        let demo = Electronics::demo();
+        doc.transact("Circuit", |tx| *tx.electronics_mut() = demo.clone());
+        assert_eq!(doc.electronics, demo);
+        assert!(doc.take_changes().electronics);
+        assert!(doc.is_dirty());
+        let revision = doc.revision();
+        doc.transact("No change", |tx| {
+            tx.electronics_mut();
+        });
+        assert_eq!(doc.revision(), revision);
+        assert!(doc.take_changes().is_empty());
+        assert_eq!(doc.undo().as_deref(), Some("Circuit"));
+        assert_eq!(doc.electronics, Electronics::default());
+        assert!(doc.take_changes().electronics);
+        doc.redo();
+        assert_eq!(doc.electronics, demo);
+        doc.undo();
+        doc.transact("Resize board", |tx| {
+            tx.electronics_mut().board.width = 120.0
+        });
+        assert!(!doc.can_redo());
+    }
 
     #[test]
     fn undo_redo_round_trip() {

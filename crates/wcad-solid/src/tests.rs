@@ -1021,6 +1021,222 @@ fn regenerate_errors_do_not_panic() {
     assert!(r.bodies.is_empty());
 }
 
+fn box_feature(id: u64, size: DVec3, origin: DVec3) -> Feature {
+    feature(
+        id,
+        FeatureKind::Primitive {
+            shape: Primitive::Box { size },
+            placement: DAffine3::from_translation(origin),
+            op: BodyOp::NewBody,
+        },
+    )
+}
+
+#[test]
+fn kernel_extrude_rejects_invalid_lengths_before_geometry() {
+    let region = Region {
+        outer: lp(rect_curves(0.0, 0.0, 1.0, 1.0)),
+        holes: vec![],
+    };
+    let face = profile(&Plane::XY, &region);
+    for (back, forward) in [
+        (-1.0, 3.0),
+        (3.0, -1.0),
+        (0.0, 0.0),
+        (f64::MAX, f64::MAX),
+        (f64::NAN, 1.0),
+        (0.0, f64::INFINITY),
+    ] {
+        assert!(
+            matches!(
+                MtKernel.extrude(&face, DVec3::Z, back, forward),
+                Err(Error::Invalid(_))
+            ),
+            "back={back}, forward={forward}"
+        );
+    }
+    assert!(matches!(
+        MtKernel.extrude(&face, DVec3::NAN, 0.0, 1.0),
+        Err(Error::Invalid(_))
+    ));
+}
+
+#[test]
+fn mass_properties_keep_small_dimensions_far_from_the_origin() {
+    let origin = DVec3::splat(1_000_000.0);
+    let size = DVec3::new(0.001, 2.0, 3.0);
+    let body = boxp(1, origin, origin + size);
+    let mass = mass_properties(&body).unwrap();
+    assert!((mass.volume - 0.006).abs() < 1e-8, "mass={mass:?}");
+    assert!((body.approx_volume() - 0.006).abs() < 1e-8);
+    assert!((mass.bbox.size() - size).length() < 1e-9);
+    assert!((mass.centroid - (origin + size * 0.5)).length() < 1e-9);
+}
+
+#[test]
+fn outward_flush_cut_does_not_remove_a_thin_layer() {
+    let part = Part {
+        features: vec![
+            box_feature(1, DVec3::splat(10.0), DVec3::ZERO),
+            feature(
+                2,
+                FeatureKind::Sketch {
+                    plane: PlaneRef::Offset {
+                        base: Box::new(PlaneRef::Xy),
+                        distance: 10.0,
+                    },
+                    sketch: rect_sketch(2.0, 2.0, 4.0, 4.0, None),
+                },
+            ),
+            extrude(
+                3,
+                2,
+                Extent::Blind { distance: 3.0 },
+                BodyOp::Cut {
+                    target: Some(BodyRef(FeatureId(1))),
+                },
+            ),
+        ],
+        rollback: None,
+    };
+    let result = regenerate(&part, &mut RegenCache::new());
+    assert!(
+        !result.status_of(FeatureId(3)).unwrap().is_error(),
+        "{:?}",
+        result.feature_status
+    );
+    assert!(
+        (volume(&result.bodies[0]) - 1000.0).abs() < 1e-9,
+        "outward cutter changed target volume to {}",
+        volume(&result.bodies[0])
+    );
+}
+
+#[test]
+fn through_all_join_uses_selected_target_not_unrelated_bodies() {
+    let part = Part {
+        features: vec![
+            box_feature(1, DVec3::new(10.0, 10.0, 2.0), DVec3::ZERO),
+            box_feature(
+                2,
+                DVec3::new(10.0, 10.0, 100.0),
+                DVec3::new(100.0, 0.0, 0.0),
+            ),
+            feature(
+                3,
+                FeatureKind::Sketch {
+                    plane: PlaneRef::Xy,
+                    sketch: rect_sketch(8.0, 2.0, 12.0, 4.0, None),
+                },
+            ),
+            extrude(
+                4,
+                3,
+                Extent::ThroughAll,
+                BodyOp::Join {
+                    target: Some(BodyRef(FeatureId(1))),
+                },
+            ),
+        ],
+        rollback: None,
+    };
+    let result = regenerate(&part, &mut RegenCache::new());
+    assert!(
+        !result.status_of(FeatureId(4)).unwrap().is_error(),
+        "{:?}",
+        result.feature_status
+    );
+    let target = result.body(BodyRef(FeatureId(1))).unwrap();
+    assert!(
+        (target.bbox().max.z - 2.0).abs() < 1e-9,
+        "unrelated body changed depth: {:?}",
+        target.bbox()
+    );
+    assert!(
+        (volume(target) - 208.0).abs() < 1e-6,
+        "volume = {}",
+        volume(target)
+    );
+    assert!((volume(result.body(BodyRef(FeatureId(2))).unwrap()) - 10000.0).abs() < 1e-6);
+}
+
+#[test]
+fn negative_two_sided_extent_is_rejected_without_changing_the_target() {
+    let part = Part {
+        features: vec![
+            box_feature(1, DVec3::splat(10.0), DVec3::ZERO),
+            feature(
+                2,
+                FeatureKind::Sketch {
+                    plane: PlaneRef::Xy,
+                    sketch: rect_sketch(2.0, 2.0, 4.0, 4.0, None),
+                },
+            ),
+            extrude(
+                3,
+                2,
+                Extent::TwoSided {
+                    forward: 3.0,
+                    backward: -1.0,
+                },
+                BodyOp::Cut {
+                    target: Some(BodyRef(FeatureId(1))),
+                },
+            ),
+        ],
+        rollback: None,
+    };
+    let result = regenerate(&part, &mut RegenCache::new());
+    assert!(
+        result.status_of(FeatureId(3)).unwrap().is_error(),
+        "{:?}",
+        result.feature_status
+    );
+    assert!((volume(&result.bodies[0]) - 1000.0).abs() < 1e-9);
+}
+
+#[test]
+fn flush_and_shallow_pockets_preserve_requested_depth() {
+    for depth in [3.0, 0.001] {
+        let part = Part {
+            features: vec![
+                box_feature(1, DVec3::splat(10.0), DVec3::ZERO),
+                feature(
+                    2,
+                    FeatureKind::Sketch {
+                        plane: PlaneRef::Offset {
+                            base: Box::new(PlaneRef::Xy),
+                            distance: 10.0,
+                        },
+                        sketch: rect_sketch(2.0, 2.0, 4.0, 4.0, None),
+                    },
+                ),
+                extrude(
+                    3,
+                    2,
+                    Extent::Blind { distance: -depth },
+                    BodyOp::Cut {
+                        target: Some(BodyRef(FeatureId(1))),
+                    },
+                ),
+            ],
+            rollback: None,
+        };
+        let result = regenerate(&part, &mut RegenCache::new());
+        assert!(
+            !result.status_of(FeatureId(3)).unwrap().is_error(),
+            "depth={depth}: {:?}",
+            result.feature_status
+        );
+        let expected = 1000.0 - 4.0 * depth;
+        assert!(
+            (volume(&result.bodies[0]) - expected).abs() < 1e-6,
+            "depth={depth}: got {} expected {expected}",
+            volume(&result.bodies[0])
+        );
+    }
+}
+
 #[test]
 fn regenerate_primitives_patterns_mirror() {
     let part = Part {
